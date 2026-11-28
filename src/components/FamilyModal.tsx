@@ -11,7 +11,7 @@ interface Props {
   token: string;
   currentUserId: number; // 当前登录用户 id（判断是否 owner）
   onClose: () => void;
-  onFamilyChanged: () => void; // 创建/加入/退出后刷新外层状态
+  onFamilyChanged: (family?: FamilyInfo | null) => void; // 创建/加入传 family，退出传 null，资料修改不传
   onError: (msg: string) => void;
 }
 
@@ -83,9 +83,9 @@ export default function FamilyModal({
     setBusy(true);
     try {
       const { apiCreateFamily } = await import('../sync/apiClient');
-      await apiCreateFamily(baseUrl, token, name.trim());
+      const res = await apiCreateFamily(baseUrl, token, name.trim());
       hapticLight();
-      onFamilyChanged();
+      onFamilyChanged(res.family);
       reload();
     } catch (e) {
       hapticError();
@@ -106,9 +106,9 @@ export default function FamilyModal({
     setBusy(true);
     try {
       const { apiJoinFamily } = await import('../sync/apiClient');
-      await apiJoinFamily(baseUrl, token, code);
+      const res = await apiJoinFamily(baseUrl, token, code);
       hapticLight();
-      onFamilyChanged();
+      onFamilyChanged(res.family);
       reload();
     } catch (e) {
       hapticError();
@@ -156,7 +156,7 @@ export default function FamilyModal({
               const { apiLeaveFamily } = await import('../sync/apiClient');
               await apiLeaveFamily(baseUrl, token);
               hapticLight();
-              onFamilyChanged();
+              onFamilyChanged(null);
               setFamily(null);
               setMembers([]);
             } catch (e) {

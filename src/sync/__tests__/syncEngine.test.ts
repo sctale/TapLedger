@@ -1,0 +1,277 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SETTING_KEYS } from '../../constants';
+import type { LedgerInfo } from '../serverTypes';
+import { runSync, selectActiveLedger } from '../syncEngine';
+
+const mocks = vi.hoisted(() => ({
+  emit: vi.fn(),
+  showToast: vi.fn(),
+  getDB: vi.fn(),
+  saveSetting: vi.fn(),
+  getSetting: vi.fn(),
+  getActiveLedgerId: vi.fn(),
+  setActiveLedgerId: vi.fn(),
+  adoptUnassignedRowsIntoLedger: vi.fn(),
+  clampFutureTimestamps: vi.fn(),
+  setCustomCategoriesCache: vi.fn(),
+  apiSyncPull: vi.fn(),
+  apiSyncPush: vi.fn(),
+  apiGetLedgers: vi.fn(),
+  getSyncConfig: vi.fn(),
+  refreshMembersCache: vi.fn(),
+}));
+
+vi.mock('react-native', () => ({ DeviceEventEmitter: { emit: mocks.emit } }));
+vi.mock('../../components/Toast', () => ({ showToast: mocks.showToast }));
+vi.mock('../../database/ledgerDB', () => ({
+  getDB: mocks.getDB,
+  saveSetting: mocks.saveSetting,
+  getSetting: mocks.getSetting,
+  getActiveLedgerId: mocks.getActiveLedgerId,
+  setActiveLedgerId: mocks.setActiveLedgerId,
+  adoptUnassignedRowsIntoLedger: mocks.adoptUnassignedRowsIntoLedger,
+  clampFutureTimestamps: mocks.clampFutureTimestamps,
+  setCustomCategoriesCache: mocks.setCustomCategoriesCache,
+}));
+vi.mock('../apiClient', () => ({
+  ApiError: class ApiError extends Error {
+    status: number;
+    constructor(message: string, status: number) {
+      super(message);
+      this.status = status;
+    }
+  },
+  apiSyncPull: mocks.apiSyncPull,
+  apiSyncPush: mocks.apiSyncPush,
+  apiGetLedgers: mocks.apiGetLedgers,
+  getSyncConfig: mocks.getSyncConfig,
+}));
+vi.mock('../memberUtils', () => ({ refreshMembersCache: mocks.refreshMembersCache }));
+
+const familyLedger: LedgerInfo = { id: 1, name: '家庭账本', type: 'family', role: 'member' };
+const personalLedger: LedgerInfo = { id: 2, name: '个人账本', type: 'personal', role: 'owner' };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+describe('runSync ledger scope', () => {
+  let activeLedger: number;
+  let settings: Map<string, string>;
+  let insertedLedgerIds: number[];
+  let pullStarted: () => void;
+  let started: Promise<void>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    activeLedger = 1;
+    settings = new Map([
+      [SETTING_KEYS.SYNC_TOKEN, 'token'],
+      [SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, '1'],
+      [SETTING_KEYS.SYNC_USER_ID, '42'],
+      [SETTING_KEYS.SYNC_LEDGER_EXPLICIT, '42'],
+    ]);
+    insertedLedgerIds = [];
+    pullStarted = () => {};
+    started = new Promise<void>((r) => {
+      pullStarted = r;
+    });
+
+    mocks.getSyncConfig.mockResolvedValue({ baseUrl: 'http://server', token: 'token' });
+    mocks.getSetting.mockImplementation(async (key: string) => settings.get(key) ?? null);
+    mocks.saveSetting.mockImplementation(async (key: string, value: string) => {
+      settings.set(key, value);
+    });
+    mocks.getActiveLedgerId.mockImplementation(() => activeLedger);
+    mocks.setActiveLedgerId.mockImplementation((id: number) => {
+      activeLedger = id;
+    });
+    mocks.apiGetLedgers.mockResolvedValue({ ledgers: [personalLedger, familyLedger] });
+    mocks.apiSyncPush.mockResolvedValue({ applied: 0, rejected: 0, serverTime: 1000 });
+    mocks.adoptUnassignedRowsIntoLedger.mockResolvedValue(undefined);
+    mocks.clampFutureTimestamps.mockResolvedValue(0);
+    mocks.setCustomCategoriesCache.mockResolvedValue(undefined);
+    mocks.refreshMembersCache.mockResolvedValue([]);
+
+    const db = {
+      getAllAsync: vi.fn().mockResolvedValue([]),
+      getFirstAsync: vi.fn().mockResolvedValue(null),
+      runAsync: vi.fn(async (sql: string, params: unknown[]) => {
+        if (sql.includes('INSERT INTO ledger_records')) insertedLedgerIds.push(Number(params.at(-1)));
+        return { changes: 1 };
+      }),
+      withTransactionAsync: vi.fn(async (cb: () => Promise<void>) => cb()),
+    };
+    mocks.getDB.mockResolvedValue(db);
+  });
+
+  it('pull 在途时全局账本变化，响应仍写入请求账本且只推进请求账本水位', async () => {
+    const pull = deferred<{
+      serverTime: number;
+      changes: {
+        records: [
+          {
+            uuid: 'record-0001';
+            userId: 99;
+            amount: 25;
+            category: 'food';
+            type: 'expense';
+            note: '创建者的流水';
+            date: '2026-11-28';
+            timestamp: 1000;
+            reimbursable: 0;
+            reimbursed: 0;
+            updatedAt: 1000;
+            deleted: 0;
+          },
+        ];
+        recurring: [];
+        customCategories: [];
+      };
+    }>();
+    mocks.apiSyncPull.mockImplementation(() => {
+      pullStarted();
+      return pull.promise;
+    });
+
+    const syncing = runSync();
+    await started;
+    activeLedger = 2; // 模拟后台同步在途时用户切到个人账本
+    pull.resolve({
+      serverTime: 1000,
+      changes: {
+        records: [
+          {
+            uuid: 'record-0001',
+            userId: 99,
+            amount: 25,
+            category: 'food',
+            type: 'expense',
+            note: '创建者的流水',
+            date: '2026-11-28',
+            timestamp: 1000,
+            reimbursable: 0,
+            reimbursed: 0,
+            updatedAt: 1000,
+            deleted: 0,
+          },
+        ],
+        recurring: [],
+        customCategories: [],
+      },
+    });
+
+    const result = await syncing;
+    expect(result.ok).toBe(true);
+    expect(insertedLedgerIds).toEqual([1]);
+    expect(settings.get('sync.last_pull_at.1')).toBe('1000');
+    expect(settings.has('sync.last_pull_at.2')).toBe(false);
+  });
+
+  it('旧用户未显式选择账本时，即使保存的是个人账本也优先同步家庭账本', async () => {
+    settings.set(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, '2');
+    settings.delete('sync.ledger_explicit');
+    mocks.apiSyncPull.mockResolvedValue({
+      serverTime: 1000,
+      changes: { records: [], recurring: [], customCategories: [] },
+    });
+
+    const result = await runSync();
+    expect(result.ok).toBe(true);
+    expect(mocks.apiSyncPull).toHaveBeenCalledWith('http://server', 'token', 0, 1);
+    expect(settings.get(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID)).toBe('1');
+  });
+
+  it('切账本会等待当前同步结束，不在半程修改全局作用域', async () => {
+    const pull = deferred<{
+      serverTime: number;
+      changes: { records: []; recurring: []; customCategories: [] };
+    }>();
+    mocks.apiSyncPull.mockImplementation(() => {
+      pullStarted();
+      return pull.promise;
+    });
+
+    const syncing = runSync();
+    await started;
+    let switchDone = false;
+    const switching = selectActiveLedger(personalLedger, true).then(() => {
+      switchDone = true;
+    });
+    await Promise.resolve();
+    expect(switchDone).toBe(false);
+    expect(activeLedger).toBe(1);
+    expect(settings.get(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID)).toBe('1');
+
+    pull.resolve({ serverTime: 1000, changes: { records: [], recurring: [], customCategories: [] } });
+    await syncing;
+    await switching;
+
+    expect(switchDone).toBe(true);
+    expect(activeLedger).toBe(2);
+    expect(settings.get(SETTING_KEYS.SYNC_LEDGER_EXPLICIT)).toBe('42');
+    expect(mocks.emit).toHaveBeenCalledWith('ledger:scope_changed');
+  });
+
+  it('等待切账本时发生注销，旧选择不会复活已清空的账本作用域', async () => {
+    const pull = deferred<{
+      serverTime: number;
+      changes: { records: []; recurring: []; customCategories: [] };
+    }>();
+    mocks.apiSyncPull.mockImplementation(() => {
+      pullStarted();
+      return pull.promise;
+    });
+
+    const syncing = runSync();
+    await started;
+    const switching = selectActiveLedger(personalLedger, true);
+    const rejected = expect(switching).rejects.toThrow('登录状态已变化');
+    settings.set(SETTING_KEYS.SYNC_TOKEN, '');
+    settings.set(SETTING_KEYS.SYNC_USER_ID, '0');
+    settings.set(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, '0');
+    activeLedger = 0;
+
+    pull.resolve({ serverTime: 1000, changes: { records: [], recurring: [], customCategories: [] } });
+    await syncing;
+    await rejected;
+
+    expect(activeLedger).toBe(0);
+    expect(settings.get(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID)).toBe('0');
+  });
+
+  it('显式选择标记属于其他账号时，不继承该账号的账本偏好', async () => {
+    settings.set(SETTING_KEYS.SYNC_USER_ID, '43');
+    settings.set(SETTING_KEYS.SYNC_LEDGER_EXPLICIT, '42');
+    settings.set(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, '2');
+    mocks.apiSyncPull.mockResolvedValue({
+      serverTime: 1000,
+      changes: { records: [], recurring: [], customCategories: [] },
+    });
+
+    const result = await runSync();
+    expect(result.ok).toBe(true);
+    expect(mocks.apiSyncPull).toHaveBeenCalledWith('http://server', 'token', 0, 1);
+  });
+
+  it('旧家庭账本只全量补拉一次，不重置 push 水位', async () => {
+    settings.set('sync.last_pull_at.1', '999');
+    settings.set('sync.last_push_at.1', '777');
+    const sinceValues: number[] = [];
+    mocks.apiSyncPull.mockImplementation(async (_base: string, _token: string, since: number) => {
+      sinceValues.push(since);
+      return { serverTime: 1000, changes: { records: [], recurring: [], customCategories: [] } };
+    });
+
+    await runSync();
+    await runSync();
+
+    expect(sinceValues).toEqual([0, 1000]);
+    expect(settings.get('sync.last_push_at.1')).toBe('777');
+    expect(settings.get('sync.family_pull_rescan_v1.1')).toBe('1');
+  });
+});

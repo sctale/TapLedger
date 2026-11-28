@@ -25,21 +25,31 @@ export default function ReimburseScreen() {
   const [editing, setEditing] = useState<LedgerRecord | null>(null);
 
   const { showToast } = useToast();
+  const mountedRef = useRef(true);
+  const reloadSeq = useRef(0);
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
 
   const multiMember = members.length > 1;
   const filterName = members.find((m) => m.id === memberFilter)?.displayName ?? '';
 
   const reload = useCallback(async () => {
+    const seq = ++reloadSeq.current;
     try {
       // 合计与列表用同一个筛选条件，保证顶部数字就是下面这些条目的和
       const [rsSum, rsRec] = await Promise.all([
         getReimbursableSummary(memberFilter),
         getReimbursableRecords(memberFilter),
       ]);
+      if (!mountedRef.current || seq !== reloadSeq.current) return;
       setReimburseSummary(rsSum);
       setReimburseRecords(rsRec);
     } catch {
-      showToast('报销数据加载失败', 'error');
+      if (mountedRef.current && seq === reloadSeq.current) showToast('报销数据加载失败', 'error');
     }
   }, [memberFilter, showToast]);
 
@@ -54,6 +64,8 @@ export default function ReimburseScreen() {
       DeviceEventEmitter.addListener(LEDGER_EVENTS.RECORDED, reload),
       DeviceEventEmitter.addListener(LEDGER_EVENTS.DATA_IMPORTED, reload),
       DeviceEventEmitter.addListener(LEDGER_EVENTS.SYNC_DONE, reload),
+      DeviceEventEmitter.addListener(LEDGER_EVENTS.AUTH_CHANGED, reload),
+      DeviceEventEmitter.addListener(LEDGER_EVENTS.LEDGER_SCOPE_CHANGED, reload),
     ];
     return () => subs.forEach((s) => s.remove());
   }, [reload]);

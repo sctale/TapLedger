@@ -10,13 +10,19 @@ import {
   View,
 } from 'react-native';
 import { COLORS, FONT_SIZE, LEDGER_EVENTS, RADIUS, SETTING_KEYS, SPACING } from '../../constants';
-import { getSetting, saveSetting, setActiveLedgerId as setDbActiveLedgerId } from '../../database/ledgerDB';
+import {
+  getSetting,
+  saveSetting,
+  setActiveLedgerId as setDbActiveLedgerId,
+  setCustomCategoriesCache,
+} from '../../database/ledgerDB';
 import { hapticError, hapticLight, hapticSuccess } from '../../utils/haptics';
 import { useToast } from '../../hooks/useToast';
 import LoginModal from '../../components/LoginModal';
 import FamilyModal from '../../components/FamilyModal';
 import Modal from '../../components/Modal';
-import { runSync, claimLocalRecordsAsUser, isSyncing } from '../../sync/syncEngine';
+import { runSync, claimLocalRecordsAsUser, isSyncing, selectActiveLedger } from '../../sync/syncEngine';
+import { chooseActiveLedger } from '../../sync/ledgerSelection';
 import {
   apiHealth,
   apiGetFamily,
@@ -24,7 +30,7 @@ import {
   apiChangePassword,
   apiDeleteAccount,
 } from '../../sync/apiClient';
-import type { LedgerInfo } from '../../sync/serverTypes';
+import type { FamilyInfo, LedgerInfo } from '../../sync/serverTypes';
 import { manageStyles } from './sharedStyles';
 
 // 同步时间的友好显示（从 ManageScreen 迁移）
@@ -201,6 +207,7 @@ export default function SyncScreen() {
   // 避免「后回来的旧响应覆盖新结果」和对已卸载组件 setState
   const mountedRef = useRef(true);
   const healthSeq = useRef(0);
+  const ledgerSeq = useRef(0);
   useEffect(
     () => () => {
       mountedRef.current = false;
@@ -209,8 +216,9 @@ export default function SyncScreen() {
   );
 
   const loadSyncState = useCallback(async () => {
+    const seq = ++ledgerSeq.current;
     try {
-      const [url, token, name, avatar, family, lastSync, uid, actId] = await Promise.all([
+      const [url, token, name, avatar, family, lastSync, uid, actId, explicitRaw] = await Promise.all([
         getSetting(SETTING_KEYS.SYNC_SERVER_URL),
         getSetting(SETTING_KEYS.SYNC_TOKEN),
         getSetting(SETTING_KEYS.SYNC_USER_DISPLAY),
@@ -219,8 +227,9 @@ export default function SyncScreen() {
         getSetting(SETTING_KEYS.SYNC_LAST_SYNC_TIME),
         getSetting(SETTING_KEYS.SYNC_USER_ID),
         getSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID),
+        getSetting(SETTING_KEYS.SYNC_LEDGER_EXPLICIT),
       ]);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== ledgerSeq.current) return;
       setServerUrl(url ?? '');
       setServerUrlDraft(''); // 已保存地址不回填明文，仅在编辑态输入
       setEditingServer(false);
@@ -230,9 +239,10 @@ export default function SyncScreen() {
       setFamilyName(family ?? '');
       setLastSyncTime(Number(lastSync ?? '0') || 0);
       setSyncUid(Number(uid ?? '0') || 0);
+      const uidNum = Number(uid ?? '0') || 0;
       const actIdNum = Number(actId ?? '0') || 0;
       setActiveLedgerId(actIdNum);
-      setDbActiveLedgerId(actIdNum); // 本地读写作用域与持久化的活动账本保持一致
+      // 不在这里直接改 DB 全局作用域：这是可能过期的快照，交给启动恢复/同步解析/选择流程。
       // 可达性探测（异步，不阻塞本页其余加载）：每次进入页面/同步完成/登录态变化都会刷新
       if (url) {
         const seq = ++healthSeq.current;
@@ -257,16 +267,17 @@ export default function SyncScreen() {
       if (url && token) {
         try {
           const { ledgers: list } = await apiGetLedgers(url, token);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || seq !== ledgerSeq.current) return;
           setLedgers(list);
-          // 未显式选中 → 自动选中个人账本
-          const personal = list.find((l) => l.type === 'personal');
-          const target = list.find((l) => l.id === actIdNum) || personal;
+          // 未显式选择且已加入家庭 → 家庭账本；显式选择 → 尊重用户。
+          // 旧版本没有显式标记，自动选中的个人账本会在升级后自动回到家庭。
+          const target = chooseActiveLedger(list, actIdNum, uidNum > 0 && explicitRaw === String(uidNum));
           if (target && target.id !== actIdNum) {
+            await selectActiveLedger(target, false);
             setActiveLedgerId(target.id);
-            setDbActiveLedgerId(target.id);
-            saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, String(target.id));
-            saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_NAME, target.name);
+          } else if (!target) {
+            setActiveLedgerId(0);
+            setDbActiveLedgerId(0);
           }
         } catch {
           // 账本列表拉取失败不阻断
@@ -361,41 +372,84 @@ export default function SyncScreen() {
     [serverUrl, showToast, loadSyncState],
   );
 
-  // 家庭变化（创建/加入/退出/资料修改）
-  const handleFamilyChanged = useCallback(async () => {
-    try {
-      const url = serverUrl || serverUrlDraft.trim().replace(/\/+$/, '');
-      const { family } = await apiGetFamily(url, syncToken);
-      await saveSetting(SETTING_KEYS.SYNC_FAMILY_NAME, family?.name ?? '');
-      setFamilyName(family?.name ?? '');
-      // 资料可能已修改（昵称/头像），从服务端回读并更新本地缓存（v0.5）
+  // 家庭变化（创建/加入/退出/资料修改）。changedFamily 仅在创建/加入成功时传入，
+  // 用来明确激活新家庭账本；资料修改不改变当前账本。
+  const handleFamilyChanged = useCallback(
+    async (changedFamily?: FamilyInfo | null) => {
       try {
-        const { apiMe } = await import('../../sync/apiClient');
-        const { user } = await apiMe(url, syncToken);
-        await Promise.all([
-          saveSetting(SETTING_KEYS.SYNC_USER_DISPLAY, user.displayName),
-          saveSetting(SETTING_KEYS.SYNC_USER_AVATAR, user.avatarEmoji),
-        ]);
-        setLoggedName(user.displayName);
-        setLoggedAvatar(user.avatarEmoji);
-      } catch {
-        // 回读失败不阻断
-      }
-      if (family) {
-        setSyncBusy(true);
-        try {
-          const res = await runSync();
-          if (res.ok) showToast(`已同步：上传 ${res.pushed} 条，下载 ${res.pulled} 条`);
-          else showToast(res.error ?? '同步失败', 'error');
-        } finally {
-          setSyncBusy(false);
+        const url = serverUrl || serverUrlDraft.trim().replace(/\/+$/, '');
+        if (changedFamily) {
+          // 创建/加入是用户明确选择共享账本的动作：先切家庭再同步，不能继续拉个人账本。
+          // 即使随后回读家庭信息失败，也不能把已成功的加入退回个人账本。
+          ledgerSeq.current += 1;
+          await selectActiveLedger(
+            {
+              id: changedFamily.id,
+              name: changedFamily.name,
+              type: 'family',
+              role: changedFamily.ownerId === syncUid ? 'owner' : 'member',
+            },
+            true,
+          );
+          setActiveLedgerId(changedFamily.id);
+          await saveSetting(SETTING_KEYS.SYNC_FAMILY_NAME, changedFamily.name);
+          setFamilyName(changedFamily.name);
         }
+        if (changedFamily === null) {
+          // 退出/解散已成功：立即回退个人账本，不依赖随后两次联网成功。
+          ledgerSeq.current += 1;
+          let personal = ledgers.find((l) => l.type === 'personal');
+          if (!personal) {
+            try {
+              const { ledgers: list } = await apiGetLedgers(url, syncToken);
+              personal = list.find((l) => l.type === 'personal');
+            } catch {
+              // 回退失败时保留现状，下一次 loadSyncState 再试
+            }
+          }
+          if (personal) {
+            await selectActiveLedger(personal, true);
+            setActiveLedgerId(personal.id);
+          }
+        }
+        let family: FamilyInfo | null = changedFamily ?? null;
+        try {
+          family = (await apiGetFamily(url, syncToken)).family;
+        } catch (e) {
+          if (changedFamily !== null) throw e;
+        }
+        await saveSetting(SETTING_KEYS.SYNC_FAMILY_NAME, family?.name ?? '');
+        setFamilyName(family?.name ?? '');
+        // 资料可能已修改（昵称/头像），从服务端回读并更新本地缓存（v0.5）
+        try {
+          const { apiMe } = await import('../../sync/apiClient');
+          const { user } = await apiMe(url, syncToken);
+          await Promise.all([
+            saveSetting(SETTING_KEYS.SYNC_USER_DISPLAY, user.displayName),
+            saveSetting(SETTING_KEYS.SYNC_USER_AVATAR, user.avatarEmoji),
+          ]);
+          setLoggedName(user.displayName);
+          setLoggedAvatar(user.avatarEmoji);
+        } catch {
+          // 回读失败不阻断
+        }
+        if (family) {
+          setSyncBusy(true);
+          try {
+            const res = await runSync();
+            if (res.ok) showToast(`已同步：上传 ${res.pushed} 条，下载 ${res.pulled} 条`);
+            else showToast(res.error ?? '同步失败', 'error');
+          } finally {
+            setSyncBusy(false);
+          }
+        }
+        DeviceEventEmitter.emit(LEDGER_EVENTS.AUTH_CHANGED);
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : '操作失败', 'error');
       }
-      DeviceEventEmitter.emit(LEDGER_EVENTS.AUTH_CHANGED);
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : '操作失败', 'error');
-    }
-  }, [serverUrl, serverUrlDraft, syncToken, showToast]);
+    },
+    [serverUrl, serverUrlDraft, syncToken, syncUid, ledgers, showToast],
+  );
 
   // 手动同步
   const handleSyncNow = useCallback(async () => {
@@ -438,10 +492,11 @@ export default function SyncScreen() {
       if (ledgerSwitchBusy || syncBusy) return;
       setLedgerSwitchBusy(true);
       try {
-        await saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, String(target.id));
-        await saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_NAME, target.name);
+        // 后台同步可能在用户点切换时已经在途：selectActiveLedger 会先等它结束，
+        // 再改全局作用域并同步目标账本。
+        ledgerSeq.current += 1;
+        await selectActiveLedger(target, true);
         setActiveLedgerId(target.id);
-        setDbActiveLedgerId(target.id); // 立即切换本地读写作用域
         // 切账本后拉取该账本数据到本地展示
         const res = await runSync();
         if (res.ok) {
@@ -467,6 +522,7 @@ export default function SyncScreen() {
 
   // 清掉本地登录态（服务器地址保留）——退出登录与注销账号共用
   const clearLoginState = useCallback(async () => {
+    ledgerSeq.current += 1;
     await Promise.all([
       saveSetting(SETTING_KEYS.SYNC_TOKEN, ''),
       saveSetting(SETTING_KEYS.SYNC_USER_ID, '0'),
@@ -484,6 +540,12 @@ export default function SyncScreen() {
     setLedgers([]);
     setActiveLedgerId(0);
     setDbActiveLedgerId(0);
+    try {
+      await setCustomCategoriesCache(0);
+      DeviceEventEmitter.emit(LEDGER_EVENTS.CATEGORIES_CHANGED);
+    } catch {
+      // 缓存刷新失败不影响退出登录
+    }
     DeviceEventEmitter.emit(LEDGER_EVENTS.AUTH_CHANGED);
   }, [setActiveLedgerId]);
 

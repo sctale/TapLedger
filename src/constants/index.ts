@@ -301,6 +301,7 @@ export const LEDGER_EVENTS = {
   CATEGORIES_CHANGED: 'ledger:categories_changed',
   SYNC_DONE: 'ledger:sync_done', // 一轮同步完成
   AUTH_CHANGED: 'ledger:auth_changed', // 登录态变化（登录/退出/加入家庭）
+  LEDGER_SCOPE_CHANGED: 'ledger:scope_changed', // 个人/家庭账本作用域切换
   SETTINGS_CHANGED: 'ledger:settings_changed', // 设置变更（月度预算等，跨页即时生效）
 } as const;
 
@@ -321,6 +322,8 @@ export const SETTING_KEYS = {
   SYNC_MEMBERS_JSON: 'sync.members_json', // 家庭成员缓存（v0.5 记账人标识）
   SYNC_ACTIVE_LEDGER_ID: 'sync.active_ledger_id', // 当前账本 id（个人/家庭）
   SYNC_ACTIVE_LEDGER_NAME: 'sync.active_ledger_name', // 当前账本名
+  SYNC_LEDGER_EXPLICIT: 'sync.ledger_explicit', // 手动选过账本的用户 ID（空=未显式选择；用于跨账号隔离偏好）
+  SYNC_FAMILY_PULL_RESCAN: 'sync.family_pull_rescan_v1', // 家庭账本一次性全量补拉标记（按账本 ID 拼后缀）
   // ===== 快捷记账偏好（v0.9.1，随手记式）=====
   CONTINUOUS_MODE: 'continuous_mode', // 连记开关（保存后不弹提示，便于连续补记）
   LAST_AMOUNT_BY_CATEGORY: 'last_amount_by_category', // 各分类最近一次金额（JSON: {categoryKey: number}）

@@ -13,7 +13,14 @@ import {
   clampFutureTimestamps,
 } from '../database/ledgerDB';
 import { apiSyncPull, apiSyncPush, apiGetLedgers, getSyncConfig, ApiError } from './apiClient';
-import type { SyncChanges, SyncCustomCategoryDTO, SyncRecordDTO, SyncRecurringDTO } from './serverTypes';
+import { chooseActiveLedger } from './ledgerSelection';
+import type {
+  LedgerInfo,
+  SyncChanges,
+  SyncCustomCategoryDTO,
+  SyncRecordDTO,
+  SyncRecurringDTO,
+} from './serverTypes';
 
 export interface SyncResult {
   ok: boolean;
@@ -26,26 +33,92 @@ export interface SyncResult {
 }
 
 let syncing = false;
+let syncWaiters: (() => void)[] = [];
+let selectionSeq = 0;
+let selectionQueue: Promise<void> = Promise.resolve();
 
 export function isSyncing(): boolean {
   return syncing;
 }
 
-// 解析当前同步账本 id（未显式选择 → 取个人账本兜底）
+/** 等待当前同步结束（不轮询）。切账本必须串行，不能在半程切换全局作用域。 */
+export async function waitForSync(): Promise<void> {
+  if (!syncing) return;
+  await new Promise<void>((resolve) => syncWaiters.push(resolve));
+}
+
+// 解析当前同步账本 id。未显式选择且已加入家庭 → 家庭；显式选择 → 尊重保存且可访问的账本。
 async function resolveActiveLedgerId(baseUrl: string, token: string): Promise<number> {
-  const saved = await getSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID);
-  const savedId = Number(saved ?? '0') || 0;
-  if (savedId > 0) return savedId;
-  const { ledgers } = await apiGetLedgers(baseUrl, token).catch((e) => {
-    // 凭证失效（401）交给主 catch 清理登录态，不再吞掉
+  const [savedRaw, explicitRaw, userIdRaw] = await Promise.all([
+    getSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID),
+    getSetting(SETTING_KEYS.SYNC_LEDGER_EXPLICIT),
+    getSetting(SETTING_KEYS.SYNC_USER_ID),
+  ]);
+  const savedId = Number(savedRaw ?? '0') || 0;
+  const userId = Number(userIdRaw ?? '0') || 0;
+  const explicit = userId > 0 && explicitRaw === String(userId);
+
+  let ledgers: LedgerInfo[];
+  try {
+    ({ ledgers } = await apiGetLedgers(baseUrl, token));
+  } catch (e) {
+    // 凭证失效交给主 catch；账本列表临时失败时尊重已保存 ID，离线仍可尝试同步。
     if (e instanceof ApiError && e.status === 401) throw e;
-    return { ledgers: [] as { type: string; id: number }[] };
-  });
-  const personal = ledgers.find((l) => l.type === 'personal');
-  if (personal) {
-    await saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, String(personal.id));
+    return savedId;
   }
-  return personal?.id ?? 0;
+
+  const target = chooseActiveLedger(ledgers, savedId, explicit);
+  if (target) {
+    await saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, String(target.id));
+    await saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_NAME, target.name);
+  }
+
+  // 旧版本切账本竞态可能已经推进过家庭 pull 水位却没把数据写进家庭。
+  // 每个家庭账本只重置一次 pull 水位，靠 LWW 幂等补拉；不重置 push、不删本地数据。
+  for (const family of ledgers.filter((l) => l.type === 'family')) {
+    const rescanKey = watermarkKey(SETTING_KEYS.SYNC_FAMILY_PULL_RESCAN, family.id);
+    if ((await getSetting(rescanKey)) !== '1') {
+      await saveSetting(watermarkKey(SETTING_KEYS.SYNC_LAST_PULL_AT, family.id), '0');
+      await saveSetting(rescanKey, '1');
+    }
+  }
+
+  return target?.id ?? 0;
+}
+
+// 手动/加入家庭时统一切换活动账本；内部先等待当前同步结束，避免半程切换。
+export async function selectActiveLedger(ledger: LedgerInfo, explicit = true): Promise<void> {
+  const task = selectionQueue.then(() => selectActiveLedgerNow(ledger, explicit));
+  selectionQueue = task.catch(() => {});
+  return task;
+}
+
+async function selectActiveLedgerNow(ledger: LedgerInfo, explicit: boolean): Promise<void> {
+  const seq = ++selectionSeq;
+  const [tokenBefore, userIdRaw] = await Promise.all([
+    getSetting(SETTING_KEYS.SYNC_TOKEN),
+    getSetting(SETTING_KEYS.SYNC_USER_ID),
+  ]);
+  const userId = Number(userIdRaw ?? '0') || 0;
+  await waitForSync();
+  // 等待期间可能已注销、401、或发起了更新的账本选择；旧请求不能把作用域“复活”。
+  const [tokenAfter, userIdAfterRaw] = await Promise.all([
+    getSetting(SETTING_KEYS.SYNC_TOKEN),
+    getSetting(SETTING_KEYS.SYNC_USER_ID),
+  ]);
+  const userIdAfter = Number(userIdAfterRaw ?? '0') || 0;
+  if (seq !== selectionSeq) throw new Error('账本选择已变更，请重试');
+  if (!tokenBefore || !tokenAfter || userId <= 0 || userIdAfter !== userId) {
+    throw new Error('登录状态已变化，请重新登录');
+  }
+  await saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID, String(ledger.id));
+  await saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_NAME, ledger.name);
+  if (explicit) await saveSetting(SETTING_KEYS.SYNC_LEDGER_EXPLICIT, String(userId));
+  setActiveLedgerId(ledger.id);
+  const { setCustomCategoriesCache } = await import('../database/ledgerDB');
+  await setCustomCategoriesCache(ledger.id);
+  DeviceEventEmitter.emit(LEDGER_EVENTS.LEDGER_SCOPE_CHANGED);
+  DeviceEventEmitter.emit(LEDGER_EVENTS.CATEGORIES_CHANGED);
 }
 
 // 每本账本独立水位 key（避免个人/家庭切换后互相污染）
@@ -57,9 +130,9 @@ function watermarkKey(base: string, ledgerId: number): string {
 
 async function collectPushChanges(
   sinceTs: number,
+  ledgerId: number,
 ): Promise<{ changes: Partial<SyncChanges>; maxLocalTs: number }> {
   const db = await getDB();
-  const ledgerId = getActiveLedgerId();
 
   const records = await db.getAllAsync<SyncRecordDTO & { user_id: number }>(
     `SELECT uuid, user_id as userId, amount, category, type, note, date, timestamp,
@@ -97,9 +170,8 @@ async function collectPushChanges(
 
 // ===== pull：服务端变更 → 本地 upsert（LWW）=====
 
-async function applyPullChanges(changes: SyncChanges, serverTime: number): Promise<number> {
+async function applyPullChanges(changes: SyncChanges, serverTime: number, ledgerId: number): Promise<number> {
   const db = await getDB();
-  const activeLedger = getActiveLedgerId();
   // v0.11.21：本地时间「跑到服务端时刻之后」说明这台设备时钟超前。
   // 此时本地 updated_at 不可信：它会让 r.updatedAt > local.updated_at 永远为假，
   // 家人的后续编辑被长期忽略；而服务端 push 时其实已把该行钳到服务端时间。
@@ -114,7 +186,7 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number): Promi
     for (const r of changes.records) {
       const local = await db.getFirstAsync<{ id: number; updated_at: number }>(
         'SELECT id, updated_at FROM ledger_records WHERE uuid = ? AND ledger_id = ?',
-        [r.uuid, activeLedger],
+        [r.uuid, ledgerId],
       );
       if (local) {
         if (r.updatedAt > local.updated_at || localIsFuture(local.updated_at)) {
@@ -156,7 +228,7 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number): Promi
             r.userId,
             r.updatedAt,
             r.deleted,
-            activeLedger,
+            ledgerId,
           ],
         );
         applied++;
@@ -167,7 +239,7 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number): Promi
     for (const r of changes.recurring) {
       const local = await db.getFirstAsync<{ id: number; updated_at: number }>(
         'SELECT id, updated_at FROM recurring_rules WHERE uuid = ? AND ledger_id = ?',
-        [r.uuid, activeLedger],
+        [r.uuid, ledgerId],
       );
       if (local) {
         if (r.updatedAt > local.updated_at || localIsFuture(local.updated_at)) {
@@ -216,7 +288,7 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number): Promi
             r.userId,
             r.updatedAt,
             r.deleted,
-            activeLedger,
+            ledgerId,
           ],
         );
         applied++;
@@ -229,7 +301,7 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number): Promi
     for (const c of changes.customCategories) {
       const renamed = await db.getFirstAsync<{ rowid: number; updated_at: number }>(
         'SELECT rowid, updated_at FROM custom_categories WHERE uuid = ? AND key <> ? AND ledger_id = ?',
-        [c.uuid, c.key, activeLedger],
+        [c.uuid, c.key, ledgerId],
       );
       if (renamed && (c.updatedAt > renamed.updated_at || localIsFuture(renamed.updated_at))) {
         await db.runAsync('DELETE FROM custom_categories WHERE rowid = ?', [renamed.rowid]);
@@ -246,7 +318,7 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number): Promi
         [
           c.key,
           c.uuid,
-          activeLedger,
+          ledgerId,
           c.label,
           c.emoji,
           c.color,
@@ -282,13 +354,20 @@ export async function runSync(): Promise<SyncResult> {
       return { ok: false, pushed: 0, pulled: 0, error: '未选择账本，请在同步页选择个人/家庭账本' };
     }
     // 解析/切换活动账本后：DB 层读写限定到该账本，并把本地未归属存量一次性认领进来（幂等）
+    const previousLedger = getActiveLedgerId();
     setActiveLedgerId(ledgerId);
+    if (previousLedger !== ledgerId) {
+      const { setCustomCategoriesCache } = await import('../database/ledgerDB');
+      await setCustomCategoriesCache(ledgerId);
+      DeviceEventEmitter.emit(LEDGER_EVENTS.LEDGER_SCOPE_CHANGED);
+      DeviceEventEmitter.emit(LEDGER_EVENTS.CATEGORIES_CHANGED);
+    }
     await adoptUnassignedRowsIntoLedger(ledgerId);
 
     // --- push ---
     const lastPushStr = await getSetting(watermarkKey(SETTING_KEYS.SYNC_LAST_PUSH_AT, ledgerId));
     const lastPushAt = Number(lastPushStr ?? '0') || 0;
-    const { changes, maxLocalTs } = await collectPushChanges(lastPushAt);
+    const { changes, maxLocalTs } = await collectPushChanges(lastPushAt, ledgerId);
     const pushCount = Object.values(changes).reduce((s, arr) => s + (arr?.length ?? 0), 0);
     let invalid = 0;
     let invalidIds: string[] | undefined;
@@ -312,7 +391,7 @@ export async function runSync(): Promise<SyncResult> {
     const lastPullAt = Number(lastPullStr ?? '0') || 0;
     const pullRes = await apiSyncPull(config.baseUrl, config.token, lastPullAt, ledgerId);
     const serverTime = pullRes.serverTime || Date.now();
-    const pulled = await applyPullChanges(pullRes.changes, serverTime);
+    const pulled = await applyPullChanges(pullRes.changes, serverTime, ledgerId);
     await saveSetting(watermarkKey(SETTING_KEYS.SYNC_LAST_PULL_AT, ledgerId), String(serverTime));
     await saveSetting(SETTING_KEYS.SYNC_LAST_SYNC_TIME, String(Date.now()));
 
@@ -321,7 +400,7 @@ export async function runSync(): Promise<SyncResult> {
     // ② push 水位若已被未来值顶到前面，回落后这些行才能在下一轮重新推上去；
     //    （否则会出现「同步过一次以后本地新记账永远传不出去」）
     try {
-      await clampFutureTimestamps(serverTime);
+      await clampFutureTimestamps(serverTime, ledgerId);
       const pushKey = watermarkKey(SETTING_KEYS.SYNC_LAST_PUSH_AT, ledgerId);
       const pushMark = Number((await getSetting(pushKey)) ?? '0') || 0;
       if (pushMark > serverTime) {
@@ -336,7 +415,8 @@ export async function runSync(): Promise<SyncResult> {
     // 有数据落库 → 通知页面刷新
     if (pulled > 0) {
       const { setCustomCategoriesCache } = await import('../database/ledgerDB');
-      await setCustomCategoriesCache();
+      // 全局分类缓存只服务“当前查看账本”；同步目标已被用户切走时不要用旧账本覆盖它。
+      if (getActiveLedgerId() === ledgerId) await setCustomCategoriesCache(ledgerId);
       DeviceEventEmitter.emit(LEDGER_EVENTS.RECORDED);
     }
 
@@ -344,7 +424,14 @@ export async function runSync(): Promise<SyncResult> {
     try {
       const { refreshMembersCache } = await import('./memberUtils');
       await refreshMembersCache(config.baseUrl, config.token);
-    } catch {
+    } catch (e) {
+      // 已被移出家庭时 /family/members 会 403；清掉旧家庭缓存，避免个人账本继续显示家人徽章。
+      if (e instanceof ApiError && e.status === 403) {
+        await Promise.all([
+          saveSetting(SETTING_KEYS.SYNC_MEMBERS_JSON, ''),
+          saveSetting(SETTING_KEYS.SYNC_FAMILY_NAME, ''),
+        ]);
+      }
       // 成员缓存失败不影响同步主流程
     }
 
@@ -373,6 +460,13 @@ export async function runSync(): Promise<SyncResult> {
         saveSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_NAME, ''),
       ]);
       setActiveLedgerId(0);
+      try {
+        const { setCustomCategoriesCache } = await import('../database/ledgerDB');
+        await setCustomCategoriesCache(0);
+        DeviceEventEmitter.emit(LEDGER_EVENTS.CATEGORIES_CHANGED);
+      } catch {
+        // 缓存刷新失败不影响登录态清理
+      }
       DeviceEventEmitter.emit(LEDGER_EVENTS.AUTH_CHANGED);
       // 后台自动同步这条路径原本没有任何 UI 出口（返回值被 debounce 丢弃），
       // 用户只会发现"不知道什么时候被退出了"。这里补一次明确的提示。
@@ -391,6 +485,9 @@ export async function runSync(): Promise<SyncResult> {
     syncing = false;
     // 一轮同步结束（无论成败）→ 通知 UI 刷新同步状态与成员缓存（v0.5）
     DeviceEventEmitter.emit(LEDGER_EVENTS.SYNC_DONE);
+    const waiters = syncWaiters;
+    syncWaiters = [];
+    for (const resolve of waiters) resolve();
   }
 }
 

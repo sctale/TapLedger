@@ -89,13 +89,16 @@ export default function StatsScreen({ active }: Props) {
   const { showToast } = useToast();
 
   const scrollRef = useRef<ScrollView>(null);
+  const reimburseSeq = useRef(0);
 
   // 报销摘要加载（统计页入口展示用）
   const loadReimburseSummary = useCallback(async () => {
+    const seq = ++reimburseSeq.current;
     try {
-      setReimburseSummary(await getReimbursableSummary());
+      const summary = await getReimbursableSummary();
+      if (seq === reimburseSeq.current) setReimburseSummary(summary);
     } catch {
-      showToast('报销摘要加载失败', 'error');
+      if (seq === reimburseSeq.current) showToast('报销摘要加载失败', 'error');
     }
   }, [showToast]);
 
@@ -301,11 +304,15 @@ export default function StatsScreen({ active }: Props) {
     const subs = [
       DeviceEventEmitter.addListener(LEDGER_EVENTS.RECORDED, refreshAll),
       DeviceEventEmitter.addListener(LEDGER_EVENTS.DATA_IMPORTED, refreshAll),
-      DeviceEventEmitter.addListener(LEDGER_EVENTS.AUTH_CHANGED, loadMembers),
+      DeviceEventEmitter.addListener(LEDGER_EVENTS.AUTH_CHANGED, () => {
+        loadMembers();
+        refreshAll();
+      }),
       DeviceEventEmitter.addListener(LEDGER_EVENTS.SYNC_DONE, () => {
         loadMembers();
         refreshAll();
       }),
+      DeviceEventEmitter.addListener(LEDGER_EVENTS.LEDGER_SCOPE_CHANGED, refreshAll),
       // 设置变更（月度预算）→ 即时刷新预算卡（v0.5.5）
       DeviceEventEmitter.addListener(LEDGER_EVENTS.SETTINGS_CHANGED, refreshAll),
     ];

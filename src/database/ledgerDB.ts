@@ -686,11 +686,11 @@ export async function setRecurringLastGenerated(id: number, date: string): Promi
 
 // ===== 自定义分类 =====
 
-export async function getCustomCategories(): Promise<CustomCategory[]> {
+export async function getCustomCategories(ledgerId = activeLedgerId): Promise<CustomCategory[]> {
   const database = await getDB();
   const rows = await database.getAllAsync<Record<string, unknown>>(
     'SELECT * FROM custom_categories WHERE deleted = 0 AND ledger_id = ? ORDER BY created_at ASC',
-    [activeLedgerId],
+    [ledgerId],
   );
   return rows.map((r) => ({
     key: String(r.key),
@@ -759,10 +759,11 @@ export async function updateCustomCategory(cat: {
 }
 
 // 从 DB 加载自定义分类到内存缓存（App 启动 / 分类变更后调用）
-export async function setCustomCategoriesCache(): Promise<void> {
+export async function setCustomCategoriesCache(ledgerId = activeLedgerId): Promise<void> {
   const { setCustomCategories } = await import('../constants');
-  const list = await getCustomCategories();
-  setCustomCategories(list);
+  const list = await getCustomCategories(ledgerId);
+  // 查询在途时作用域可能已切换；只允许同步目标仍是当前账本时写全局缓存。
+  if (activeLedgerId === ledgerId) setCustomCategories(list);
 }
 
 // ===== 分类显隐/排序配置 =====
@@ -908,15 +909,15 @@ export async function bulkInsertRecords(records: Omit<LedgerRecord, 'id'>[]): Pr
 // 设备时钟超前时，push 只会被服务端钳制，本地行与 push 水位仍停在未来值：
 // 一是让本机长期忽略家人对该行的后续编辑，二是水位越过后本地新修改永远推不上去。
 // 以 pull 响应里的 serverTime 为上限统一回落，让这些行重新进入下一轮 push。
-export async function clampFutureTimestamps(cap: number): Promise<number> {
+export async function clampFutureTimestamps(cap: number, ledgerId: number): Promise<number> {
   const database = await getDB();
   let changed = 0;
   await database.withTransactionAsync(async () => {
-    // 表名为固定常量，不来自外部输入
+    // 表名为固定常量，不来自外部输入；账本由同步请求显式带入，不能读全局当前账本
     for (const table of ['ledger_records', 'recurring_rules', 'custom_categories']) {
       const res = await database.runAsync(
         `UPDATE ${table} SET updated_at = ? WHERE ledger_id = ? AND updated_at > ?`,
-        [cap, activeLedgerId, cap],
+        [cap, ledgerId, cap],
       );
       changed += res.changes;
     }

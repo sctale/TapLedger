@@ -46,18 +46,22 @@ Step '7. dad push record to family ledger'
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 $pushBody = @{
     ledgerId = $fid
-    records = @(@{ uuid = 'rec-fam-0001'; amount = 25.5; category = 'food'; type = 'expense'; note = 'family lunch'; date = '2026-08-16'; timestamp = $now; accountUuid = 'acc-fam-0001'; reimbursable = 0; reimbursed = 0; updatedAt = $now; deleted = 0 })
-    accounts = @(@{ uuid = 'acc-fam-0001'; name = 'cash'; type = 'cash'; emoji = 'v'; color = '#FFB74D'; initialBalance = 1000; sort = 0; updatedAt = $now; deleted = 0 })
+    records = @(@{ uuid = 'rec-fam-0001'; amount = 25.5; category = 'food'; type = 'expense'; note = 'family lunch'; date = '2026-08-16'; timestamp = $now; reimbursable = 0; reimbursed = 0; updatedAt = $now; deleted = 0 })
 } | ConvertTo-Json -Depth 5
 $pushFam = PostJ "$BASE/api/sync/push" $hdrDad $pushBody
 Write-Host "applied=$($pushFam.applied) rejected=$($pushFam.rejected)"
-if ($pushFam.applied -ne 2) { throw 'family push failed' }
+if ($pushFam.applied -ne 1) { throw 'family push failed' }
 
 Step '8. mom pull family ledger sees record'
 $pullBody = "{`"since`":0,`"ledgerId`":$fid}"
 $pullFam = PostJ "$BASE/api/sync/pull" $hdrMom $pullBody
 Write-Host "records=$($pullFam.changes.records.Count) note=$($pullFam.changes.records[0].note)"
 if ($pullFam.changes.records.Count -lt 1) { throw 'family pull failed' }
+if ($pullFam.changes.records[0].userId -ne $dad.user.id) { throw 'family pull lost creator userId' }
+$momLedgers = Invoke-RestMethod "$BASE/api/ledgers" -Headers $hdrMom
+$momFamily = $momLedgers.ledgers | Where-Object { $_.type -eq 'family' }
+if ($momFamily.role -ne 'member') { throw 'mom should be a normal family member' }
+Write-Host "member role=$($momFamily.role) creatorUserId=$($pullFam.changes.records[0].userId)"
 
 Step '9. isolation: mom personal ledger pull is empty'
 $momPersonal = Invoke-RestMethod "$BASE/api/ledgers" -Headers $hdrMom
@@ -71,6 +75,15 @@ $rejected = $false
 try { PostJ "$BASE/api/sync/pull" $hdrMom "{`"since`":0,`"ledgerId`":99999}" | Out-Null } catch { $rejected = $true }
 Write-Host "inexistent ledger rejected=$rejected"
 if (-not $rejected) { throw 'inexistent ledger not rejected' }
+
+$forbidden = $false
+$forbiddenStatus = 0
+try { PostJ "$BASE/api/sync/pull" $hdrMom "{`"since`":0,`"ledgerId`":$($dad.user.personalLedgerId)}" | Out-Null } catch {
+    $forbiddenStatus = [int]$_.Exception.Response.StatusCode
+    $forbidden = $forbiddenStatus -eq 403
+}
+Write-Host "dad personal ledger forbidden=$forbidden status=$forbiddenStatus"
+if (-not $forbidden) { throw 'another member personal ledger was not rejected with 403' }
 
 Step '11. missing ledgerId rejected'
 $missed = $false

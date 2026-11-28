@@ -8,6 +8,7 @@ import {
   setCustomCategoriesCache,
   getCategoryConfig,
   getSetting,
+  setActiveLedgerId,
 } from './src/database/ledgerDB';
 import { runRecurringCheck } from './src/utils/recurring';
 import { setHapticLevel } from './src/utils/haptics';
@@ -40,6 +41,9 @@ export default function App() {
     (async () => {
       try {
         await initDatabase();
+        // 先恢复上次的活动账本，再加载分类缓存/渲染页面；否则后台同步前会短暂查 ledger_id=0。
+        const activeLedger = Number((await getSetting(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID)) ?? '0') || 0;
+        setActiveLedgerId(activeLedger);
         await setCustomCategoriesCache();
         const cfg = await getCategoryConfig();
         setCategoryConfig(cfg);

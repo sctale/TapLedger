@@ -159,12 +159,21 @@ export default function LedgerScreen({ active }: Props) {
         loadMonth();
         loadDay(selectedDate);
       }),
-      // 登录态/同步完成 → 刷新成员缓存（v0.5）
+      // 登录态/同步完成 → 成员缓存与流水都刷新；同步目标/活动账本可能已变化，
+      // 即使本轮 pulled=0 也不能继续显示上一本账本的数据。
       DeviceEventEmitter.addListener(LEDGER_EVENTS.AUTH_CHANGED, () => {
         getCachedMembers().then(setMembers);
+        loadMonth();
+        loadDay(selectedDate);
       }),
       DeviceEventEmitter.addListener(LEDGER_EVENTS.SYNC_DONE, () => {
         getCachedMembers().then(setMembers);
+        loadMonth();
+        loadDay(selectedDate);
+      }),
+      DeviceEventEmitter.addListener(LEDGER_EVENTS.LEDGER_SCOPE_CHANGED, () => {
+        loadMonth();
+        loadDay(selectedDate);
       }),
     ];
     return () => subs.forEach((s) => s.remove());
