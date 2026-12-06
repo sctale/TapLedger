@@ -104,8 +104,9 @@ export default function ManageScreen({ active }: Props) {
         healthSeq.current += 1; // 让在途的旧探测结果作废
         setSyncOnline(false);
       }
-    } catch {
-      showToast('管理页数据加载失败', 'error');
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      showToast(`管理页数据加载失败：${reason}`, 'error', 8000);
     }
   }, [showToast]);
 

@@ -307,4 +307,34 @@ describe('runSync ledger scope', () => {
     expect(settings.has('sync.last_pull_seq.1')).toBe(false);
     expect(settings.get('sync.last_pull_at.1')).toBe('3000');
   });
+
+  it('大批量全量补拉分批应用，所有记录仍写入请求账本', async () => {
+    const records = Array.from({ length: 450 }, (_, i) => ({
+      uuid: `bulk-record-${String(i).padStart(4, '0')}`,
+      userId: 99,
+      amount: 1,
+      category: 'food',
+      type: 'expense' as const,
+      note: '',
+      date: '2026-12-06',
+      timestamp: 1000 + i,
+      reimbursable: 0,
+      reimbursed: 0,
+      updatedAt: 1000 + i,
+      deleted: 0,
+    }));
+    mocks.apiSyncPull.mockResolvedValue({
+      serverTime: 5000,
+      serverSeq: 450,
+      changes: { records, recurring: [], customCategories: [] },
+    });
+
+    const result = await runSync();
+
+    expect(result.ok).toBe(true);
+    expect(result.pulled).toBe(450);
+    expect(insertedLedgerIds).toHaveLength(450);
+    expect(new Set(insertedLedgerIds)).toEqual(new Set([1]));
+    expect(settings.get('sync.last_pull_seq.1')).toBe('450');
+  });
 });

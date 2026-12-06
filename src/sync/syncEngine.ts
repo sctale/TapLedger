@@ -170,6 +170,210 @@ async function collectPushChanges(
 
 // ===== pull：服务端变更 → 本地 upsert（LWW）=====
 
+// v0.12.3：首次序号全量补拉可能一次带回整本账本。此前整批数据塞在一个事务里，
+// 页面查询会排在这个长事务后面，表现为明细/统计/管理页「加载失败」。
+// 现在按 200 行一批、每批一个短事务，批间让出事件循环；水位仍只在全部成功后推进，
+// 中途失败重试是 LWW 幂等的（已提交批次重复写入会被版本比较挡掉）。
+const PULL_APPLY_BATCH_SIZE = 200;
+
+type AppDB = Awaited<ReturnType<typeof getDB>>;
+
+type PullApplyItem =
+  | { kind: 'record'; row: SyncRecordDTO }
+  | { kind: 'recurring'; row: SyncRecurringDTO }
+  | { kind: 'customCategory'; row: SyncCustomCategoryDTO };
+
+async function applyRecordRow(
+  db: AppDB,
+  r: SyncRecordDTO,
+  ledgerId: number,
+  localIsFuture: (ts: number) => boolean,
+): Promise<number> {
+  // 查找一律带 ledger_id：uuid 在本地没有唯一约束、也不分账本，
+  // 少了这个条件，家庭账本的 pull 会改写个人账本里的同 uuid 行（与服务端同源的问题）
+  const local = await db.getFirstAsync<{ id: number; updated_at: number }>(
+    'SELECT id, updated_at FROM ledger_records WHERE uuid = ? AND ledger_id = ?',
+    [r.uuid, ledgerId],
+  );
+  if (!local) {
+    await db.runAsync(
+      `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, reimbursed, uuid, user_id, updated_at, deleted, ledger_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        r.amount,
+        r.category,
+        r.type,
+        r.note,
+        r.date,
+        r.timestamp,
+        r.reimbursable,
+        r.reimbursed,
+        r.uuid,
+        r.userId,
+        r.updatedAt,
+        r.deleted,
+        ledgerId,
+      ],
+    );
+    return 1;
+  }
+  if (r.updatedAt > local.updated_at || localIsFuture(local.updated_at)) {
+    await db.runAsync(
+      `UPDATE ledger_records SET amount = ?, category = ?, type = ?, note = ?, date = ?, timestamp = ?,
+       reimbursable = ?, reimbursed = ?, user_id = ?, updated_at = ?, deleted = ?
+       WHERE id = ?`,
+      [
+        r.amount,
+        r.category,
+        r.type,
+        r.note,
+        r.date,
+        r.timestamp,
+        r.reimbursable,
+        r.reimbursed,
+        r.userId,
+        r.updatedAt,
+        r.deleted,
+        local.id,
+      ],
+    );
+    return 1;
+  }
+  return 0;
+}
+
+async function applyRecurringRow(
+  db: AppDB,
+  r: SyncRecurringDTO,
+  ledgerId: number,
+  localIsFuture: (ts: number) => boolean,
+): Promise<number> {
+  const local = await db.getFirstAsync<{ id: number; updated_at: number }>(
+    'SELECT id, updated_at FROM recurring_rules WHERE uuid = ? AND ledger_id = ?',
+    [r.uuid, ledgerId],
+  );
+  if (!local) {
+    await db.runAsync(
+      `INSERT INTO recurring_rules (name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, created_at, uuid, user_id, updated_at, deleted, ledger_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        r.name,
+        r.amount,
+        r.type,
+        r.category,
+        r.frequency,
+        r.dayOfWeek,
+        r.dayOfMonth,
+        r.monthOfYear,
+        r.note,
+        r.enabled,
+        r.lastGenerated,
+        Date.now(),
+        r.uuid,
+        r.userId,
+        r.updatedAt,
+        r.deleted,
+        ledgerId,
+      ],
+    );
+    return 1;
+  }
+  if (r.updatedAt > local.updated_at || localIsFuture(local.updated_at)) {
+    await db.runAsync(
+      `UPDATE recurring_rules SET name = ?, amount = ?, type = ?, category = ?,
+       frequency = ?, day_of_week = ?, day_of_month = ?, month_of_year = ?, note = ?, enabled = ?,
+       last_generated = ?, user_id = ?, updated_at = ?, deleted = ? WHERE id = ?`,
+      [
+        r.name,
+        r.amount,
+        r.type,
+        r.category,
+        r.frequency,
+        r.dayOfWeek,
+        r.dayOfMonth,
+        r.monthOfYear,
+        r.note,
+        r.enabled,
+        r.lastGenerated,
+        r.userId,
+        r.updatedAt,
+        r.deleted,
+        local.id,
+      ],
+    );
+    return 1;
+  }
+  return 0;
+}
+
+async function applyCategoryRow(
+  db: AppDB,
+  c: SyncCustomCategoryDTO,
+  ledgerId: number,
+  serverTime: number,
+  localIsFuture: (ts: number) => boolean,
+): Promise<number> {
+  let applied = 0;
+  // 主键是 (key, ledger_id)，改名会换主键 → 先按 uuid 清掉同账本里的旧 key 行，
+  // 再按 (key, ledger_id) 做 LWW upsert。此前是 ON CONFLICT(key) DO NOTHING：
+  // 另一本账本已有同 key 分类时这条会被永久吞掉（本地永远看不到，服务端每轮都还带着它）。
+  const renamed = await db.getFirstAsync<{ rowid: number; updated_at: number }>(
+    'SELECT rowid, updated_at FROM custom_categories WHERE uuid = ? AND key <> ? AND ledger_id = ?',
+    [c.uuid, c.key, ledgerId],
+  );
+  if (renamed && (c.updatedAt > renamed.updated_at || localIsFuture(renamed.updated_at))) {
+    await db.runAsync('DELETE FROM custom_categories WHERE rowid = ?', [renamed.rowid]);
+    applied++;
+  }
+  const res = await db.runAsync(
+    `INSERT INTO custom_categories (key, uuid, ledger_id, label, emoji, color, type, created_at, updated_at, deleted)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(key, ledger_id) DO UPDATE SET
+       uuid = excluded.uuid, label = excluded.label, emoji = excluded.emoji, color = excluded.color,
+       type = excluded.type, updated_at = excluded.updated_at, deleted = excluded.deleted
+     WHERE excluded.updated_at > custom_categories.updated_at
+        OR custom_categories.updated_at > ?`,
+    [
+      c.key,
+      c.uuid,
+      ledgerId,
+      c.label,
+      c.emoji,
+      c.color,
+      c.type,
+      Date.now(),
+      c.updatedAt,
+      c.deleted,
+      serverTime,
+    ],
+  );
+  if (res.changes > 0) applied++;
+  return applied;
+}
+
+async function applyPullItem(
+  db: AppDB,
+  item: PullApplyItem,
+  ledgerId: number,
+  serverTime: number,
+  localIsFuture: (ts: number) => boolean,
+): Promise<number> {
+  try {
+    switch (item.kind) {
+      case 'record':
+        return await applyRecordRow(db, item.row, ledgerId, localIsFuture);
+      case 'recurring':
+        return await applyRecurringRow(db, item.row, ledgerId, localIsFuture);
+      case 'customCategory':
+        return await applyCategoryRow(db, item.row, ledgerId, serverTime, localIsFuture);
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    // 带上 uuid，便于定位是哪条服务端数据导致本批失败
+    throw new Error(`同步数据应用失败（${item.row.uuid}）：${msg}`);
+  }
+}
+
 async function applyPullChanges(changes: SyncChanges, serverTime: number, ledgerId: number): Promise<number> {
   const db = await getDB();
   // v0.11.21：本地时间「跑到服务端时刻之后」说明这台设备时钟超前。
@@ -177,162 +381,25 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number, ledger
   // 家人的后续编辑被长期忽略；而服务端 push 时其实已把该行钳到服务端时间。
   // 故只要本地时间超前，就接受服务端版本（服务端时间是权威），再由 runSync 统一回落本地时间。
   const localIsFuture = (localTs: number): boolean => localTs > serverTime;
+  const items: PullApplyItem[] = [
+    ...changes.records.map((row) => ({ kind: 'record' as const, row })),
+    ...changes.recurring.map((row) => ({ kind: 'recurring' as const, row })),
+    ...changes.customCategories.map((row) => ({ kind: 'customCategory' as const, row })),
+  ];
+
   let applied = 0;
-  // 整体包事务：任一条失败即整体回滚，避免半程写入导致下次漏拉（水位不一致）
-  await db.withTransactionAsync(async () => {
-    // 查找一律带 ledger_id：uuid 在本地没有唯一约束、也不分账本，
-    // 少了这个条件，家庭账本的 pull 会改写个人账本里的同 uuid 行（与服务端同源的问题）
-    // 1) 记录
-    for (const r of changes.records) {
-      const local = await db.getFirstAsync<{ id: number; updated_at: number }>(
-        'SELECT id, updated_at FROM ledger_records WHERE uuid = ? AND ledger_id = ?',
-        [r.uuid, ledgerId],
-      );
-      if (local) {
-        if (r.updatedAt > local.updated_at || localIsFuture(local.updated_at)) {
-          await db.runAsync(
-            `UPDATE ledger_records SET amount = ?, category = ?, type = ?, note = ?, date = ?, timestamp = ?,
-             reimbursable = ?, reimbursed = ?, user_id = ?, updated_at = ?, deleted = ?
-             WHERE id = ?`,
-            [
-              r.amount,
-              r.category,
-              r.type,
-              r.note,
-              r.date,
-              r.timestamp,
-              r.reimbursable,
-              r.reimbursed,
-              r.userId,
-              r.updatedAt,
-              r.deleted,
-              local.id,
-            ],
-          );
-          applied++;
-        }
-      } else {
-        await db.runAsync(
-          `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, reimbursed, uuid, user_id, updated_at, deleted, ledger_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            r.amount,
-            r.category,
-            r.type,
-            r.note,
-            r.date,
-            r.timestamp,
-            r.reimbursable,
-            r.reimbursed,
-            r.uuid,
-            r.userId,
-            r.updatedAt,
-            r.deleted,
-            ledgerId,
-          ],
-        );
-        applied++;
+  for (let offset = 0; offset < items.length; offset += PULL_APPLY_BATCH_SIZE) {
+    const batch = items.slice(offset, offset + PULL_APPLY_BATCH_SIZE);
+    await db.withTransactionAsync(async () => {
+      for (const item of batch) {
+        applied += await applyPullItem(db, item, ledgerId, serverTime, localIsFuture);
       }
+    });
+    if (offset + PULL_APPLY_BATCH_SIZE < items.length) {
+      // 让出一帧，让页面查询/渲染能在批次之间执行，避免整轮同步把 UI 卡住
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
-
-    // 2) 周期规则
-    for (const r of changes.recurring) {
-      const local = await db.getFirstAsync<{ id: number; updated_at: number }>(
-        'SELECT id, updated_at FROM recurring_rules WHERE uuid = ? AND ledger_id = ?',
-        [r.uuid, ledgerId],
-      );
-      if (local) {
-        if (r.updatedAt > local.updated_at || localIsFuture(local.updated_at)) {
-          await db.runAsync(
-            `UPDATE recurring_rules SET name = ?, amount = ?, type = ?, category = ?,
-             frequency = ?, day_of_week = ?, day_of_month = ?, month_of_year = ?, note = ?, enabled = ?,
-             last_generated = ?, user_id = ?, updated_at = ?, deleted = ? WHERE id = ?`,
-            [
-              r.name,
-              r.amount,
-              r.type,
-              r.category,
-              r.frequency,
-              r.dayOfWeek,
-              r.dayOfMonth,
-              r.monthOfYear,
-              r.note,
-              r.enabled,
-              r.lastGenerated,
-              r.userId,
-              r.updatedAt,
-              r.deleted,
-              local.id,
-            ],
-          );
-          applied++;
-        }
-      } else {
-        await db.runAsync(
-          `INSERT INTO recurring_rules (name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, created_at, uuid, user_id, updated_at, deleted, ledger_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            r.name,
-            r.amount,
-            r.type,
-            r.category,
-            r.frequency,
-            r.dayOfWeek,
-            r.dayOfMonth,
-            r.monthOfYear,
-            r.note,
-            r.enabled,
-            r.lastGenerated,
-            Date.now(),
-            r.uuid,
-            r.userId,
-            r.updatedAt,
-            r.deleted,
-            ledgerId,
-          ],
-        );
-        applied++;
-      }
-    }
-
-    // 3) 自定义分类：主键是 (key, ledger_id)，改名会换主键 → 先按 uuid 清掉同账本里的旧 key 行，
-    //    再按 (key, ledger_id) 做 LWW upsert。此前是 ON CONFLICT(key) DO NOTHING：
-    //    另一本账本已有同 key 分类时这条会被永久吞掉（本地永远看不到，服务端每轮都还带着它）。
-    for (const c of changes.customCategories) {
-      const renamed = await db.getFirstAsync<{ rowid: number; updated_at: number }>(
-        'SELECT rowid, updated_at FROM custom_categories WHERE uuid = ? AND key <> ? AND ledger_id = ?',
-        [c.uuid, c.key, ledgerId],
-      );
-      if (renamed && (c.updatedAt > renamed.updated_at || localIsFuture(renamed.updated_at))) {
-        await db.runAsync('DELETE FROM custom_categories WHERE rowid = ?', [renamed.rowid]);
-        applied++;
-      }
-      const res = await db.runAsync(
-        `INSERT INTO custom_categories (key, uuid, ledger_id, label, emoji, color, type, created_at, updated_at, deleted)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(key, ledger_id) DO UPDATE SET
-           uuid = excluded.uuid, label = excluded.label, emoji = excluded.emoji, color = excluded.color,
-           type = excluded.type, updated_at = excluded.updated_at, deleted = excluded.deleted
-         WHERE excluded.updated_at > custom_categories.updated_at
-            OR custom_categories.updated_at > ?`,
-        [
-          c.key,
-          c.uuid,
-          ledgerId,
-          c.label,
-          c.emoji,
-          c.color,
-          c.type,
-          Date.now(),
-          c.updatedAt,
-          c.deleted,
-          serverTime,
-        ],
-      );
-      if (res.changes > 0) applied++;
-    }
-  });
-
+  }
   return applied;
 }
 

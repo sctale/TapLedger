@@ -248,8 +248,11 @@ export default function StatsScreen({ active }: Props) {
             }),
           );
         }
-      } catch {
-        if (!cancelled) showToast('统计数据加载失败', 'error');
+      } catch (e) {
+        if (!cancelled) {
+          const reason = e instanceof Error ? e.message : String(e);
+          showToast(`统计数据加载失败：${reason}`, 'error', 8000);
+        }
       } finally {
         if (!cancelled) setStatsLoading(false);
       }

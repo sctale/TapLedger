@@ -30,10 +30,12 @@ export default function DataManageScreen() {
   const reload = useCallback(async () => {
     try {
       setTotalCount(await getTotalCount());
-    } catch {
-      // 记录数读取失败保持现状
+    } catch (e) {
+      // 记录数读取失败：保留现状，并把真实原因提示出来（v0.12.3 诊断）
+      const reason = e instanceof Error ? e.message : String(e);
+      showToast(`数据管理加载失败：${reason}`, 'error', 8000);
     }
-  }, []);
+  }, [showToast]);
 
   // 挂载时加载
   useEffect(() => {

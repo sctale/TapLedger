@@ -111,6 +111,11 @@ async function migrateCustomCategoryPrimaryKey(database: SQLite.SQLiteDatabase):
 export async function initDatabase(): Promise<void> {
   const database = await getDB();
 
+  // v0.12.3：WAL + busy_timeout。首次序号全量补拉会写入大量数据，
+  // 默认回滚日志模式下读写互斥更明显；WAL 让读写并行，busy_timeout 吸收短暂占用，
+  // 避免同步期间明细/统计/管理页的查询直接报「加载失败」。
+  await database.execAsync('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+
   await database.execAsync(`
     CREATE TABLE IF NOT EXISTS ledger_records (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

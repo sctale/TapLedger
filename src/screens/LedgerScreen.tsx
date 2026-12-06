@@ -95,8 +95,11 @@ export default function LedgerScreen({ active }: Props) {
       setDailyExpense(map);
       setMaxExpense(max);
       setMonthRecords(records);
-    } catch {
-      if (mountedRef.current && seq === monthSeq.current) showToast('明细数据加载失败', 'error');
+    } catch (e) {
+      if (mountedRef.current && seq === monthSeq.current) {
+        const reason = e instanceof Error ? e.message : String(e);
+        showToast(`明细数据加载失败：${reason}`, 'error', 8000);
+      }
     }
   }, [start, end, showToast]);
 
