@@ -71,6 +71,9 @@ export default function RecurringScreen() {
       DeviceEventEmitter.addListener(LEDGER_EVENTS.RECORDED, reload),
       DeviceEventEmitter.addListener(LEDGER_EVENTS.DATA_IMPORTED, reload),
       DeviceEventEmitter.addListener(LEDGER_EVENTS.SYNC_DONE, reload),
+      // 登录/退出与账本切换都会改变「我的规则」集合，必须重新过滤（v0.12.2）
+      DeviceEventEmitter.addListener(LEDGER_EVENTS.AUTH_CHANGED, reload),
+      DeviceEventEmitter.addListener(LEDGER_EVENTS.LEDGER_SCOPE_CHANGED, reload),
     ];
     return () => subs.forEach((s) => s.remove());
   }, [reload]);
