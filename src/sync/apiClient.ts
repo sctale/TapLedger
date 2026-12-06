@@ -175,6 +175,9 @@ export async function apiSyncPull(
     method: 'POST',
     body,
     token,
+    // 首次序号全量补拉可能一次带回全部历史；默认 10s 对公网/慢 NAS 偏紧，
+    // 超时会让「补回漏记录」反复失败。拉取单独放宽到 30s。
+    timeoutMs: 30_000,
   });
 }
 
