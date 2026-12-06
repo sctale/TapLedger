@@ -131,6 +131,8 @@
 - [x] client：同步页服务端版本提示
 - [x] 单测 + typecheck + lint + prettier 全绿（54 项）
 - [x] 测试 APK 构建、aapt/apksigner 校验：`TapLedger-v0.12.2-sync-fix.apk`，versionCode 1202，
-      私有 release 签名，sha256 `6d3bddfd…a6bdcee`
+      私有 release 签名，sha256 `1a78a8bf…200cf37`（重建后含周期页刷新与 30s 拉取超时）
+- [x] server 0.5.10 镜像已推送 GHCR（`0.5.10` + `latest`，linux/amd64 + linux/arm64，
+      digest `sha256:a8a6b85f…af02a44`）
 - [ ] 真机双账号复测（用户确认）
 - [ ] 正式版发布 + SCTale 工坊同步
