@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { db } from '../db';
+import { db, currentSyncSeq, nextSyncSeq } from '../db';
 import { requireAuth, canAccessLedger } from '../auth';
 import type { SyncChanges } from '../types';
 
@@ -56,8 +56,23 @@ const customCategorySchema = z.object({
 
 const pullSchema = z.object({
   since: z.number().int().nonnegative().default(0),
+  // v0.5.10：新客户端带序号游标；老客户端不带，走原时间戳模式
+  sinceSeq: z.number().int().nonnegative().optional(),
   ledgerId: z.number().int().positive(),
 });
+
+// 周期流水 uuid 约定：`规则 uuid@YYYY-MM-DD`（客户端 runRecurringCheck 生成）。
+// 用于把这类流水的记账人强制归到规则创建者，兜住还在跑老版本、会代生成流水的设备。
+const RULE_RECORD_UUID = /^(.+)@\d{4}-\d{2}-\d{2}$/;
+const findRuleAuthor = db.prepare(
+  'SELECT user_id as ownerId FROM recurring WHERE uuid = ? AND family_id = ?',
+);
+function resolveRecordAuthor(uuid: string, ledgerId: number, fallback: number): number {
+  const m = RULE_RECORD_UUID.exec(uuid);
+  if (!m) return fallback;
+  const rule = findRuleAuthor.get(m[1], ledgerId) as { ownerId: number } | undefined;
+  return rule && rule.ownerId > 0 ? rule.ownerId : fallback;
+}
 
 // ===== 通用 LWW upsert（仅当传入 updated_at 更新时覆盖）=====
 //
@@ -70,32 +85,33 @@ const pullSchema = z.object({
 //    客户端传的 userId 仍被 schema 丢弃，伪造记账人的能力不变。
 const UPSERTS = {
   records: db.prepare(`
-    INSERT INTO records (uuid, family_id, user_id, amount, category, type, note, date, timestamp, reimbursable, reimbursed, updated_at, deleted)
-    VALUES (@uuid, @familyId, @userId, @amount, @category, @type, @note, @date, @timestamp, @reimbursable, @reimbursed, @updatedAt, @deleted)
+    INSERT INTO records (uuid, family_id, user_id, amount, category, type, note, date, timestamp, reimbursable, reimbursed, updated_at, deleted, sync_seq)
+    VALUES (@uuid, @familyId, @userId, @amount, @category, @type, @note, @date, @timestamp, @reimbursable, @reimbursed, @updatedAt, @deleted, @syncSeq)
     ON CONFLICT(uuid) DO UPDATE SET
       amount = excluded.amount, category = excluded.category,
       type = excluded.type, note = excluded.note, date = excluded.date, timestamp = excluded.timestamp,
       reimbursable = excluded.reimbursable, reimbursed = excluded.reimbursed,
-      updated_at = excluded.updated_at, deleted = excluded.deleted
+      updated_at = excluded.updated_at, deleted = excluded.deleted, sync_seq = excluded.sync_seq
     WHERE excluded.updated_at > records.updated_at AND records.family_id = excluded.family_id
   `),
   recurring: db.prepare(`
-    INSERT INTO recurring (uuid, family_id, user_id, name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, updated_at, deleted)
-    VALUES (@uuid, @familyId, @userId, @name, @amount, @type, @category, @frequency, @dayOfWeek, @dayOfMonth, @monthOfYear, @note, @enabled, @lastGenerated, @updatedAt, @deleted)
+    INSERT INTO recurring (uuid, family_id, user_id, name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, updated_at, deleted, sync_seq)
+    VALUES (@uuid, @familyId, @userId, @name, @amount, @type, @category, @frequency, @dayOfWeek, @dayOfMonth, @monthOfYear, @note, @enabled, @lastGenerated, @updatedAt, @deleted, @syncSeq)
     ON CONFLICT(uuid) DO UPDATE SET
       name = excluded.name, amount = excluded.amount, type = excluded.type,
       category = excluded.category, frequency = excluded.frequency,
       day_of_week = excluded.day_of_week, day_of_month = excluded.day_of_month, month_of_year = excluded.month_of_year,
       note = excluded.note, enabled = excluded.enabled, last_generated = excluded.last_generated,
-      updated_at = excluded.updated_at, deleted = excluded.deleted
+      updated_at = excluded.updated_at, deleted = excluded.deleted, sync_seq = excluded.sync_seq
     WHERE excluded.updated_at > recurring.updated_at AND recurring.family_id = excluded.family_id
   `),
   custom_categories: db.prepare(`
-    INSERT INTO custom_categories (uuid, family_id, key, label, emoji, color, type, updated_at, deleted)
-    VALUES (@uuid, @familyId, @key, @label, @emoji, @color, @type, @updatedAt, @deleted)
+    INSERT INTO custom_categories (uuid, family_id, key, label, emoji, color, type, updated_at, deleted, sync_seq)
+    VALUES (@uuid, @familyId, @key, @label, @emoji, @color, @type, @updatedAt, @deleted, @syncSeq)
     ON CONFLICT(uuid) DO UPDATE SET
       key = excluded.key, label = excluded.label, emoji = excluded.emoji, color = excluded.color,
-      type = excluded.type, updated_at = excluded.updated_at, deleted = excluded.deleted
+      type = excluded.type, updated_at = excluded.updated_at, deleted = excluded.deleted,
+      sync_seq = excluded.sync_seq
     WHERE excluded.updated_at > custom_categories.updated_at AND custom_categories.family_id = excluded.family_id
   `),
 };
@@ -107,12 +123,39 @@ router.post('/pull', (req, res) => {
     res.status(400).json({ error: '缺少账本参数 ledgerId' });
     return;
   }
-  const { since, ledgerId } = parsed.data;
+  const { since, sinceSeq, ledgerId } = parsed.data;
   if (!canAccessLedger(req.authUser!, ledgerId)) {
     res.status(403).json({ error: '无权访问该账本' });
     return;
   }
 
+  // v0.5.10 序号模式（新客户端）：游标与客户端时钟完全解耦。
+  // 先取序号快照再查数据：快照之后入库的行序号只会更大，本轮不返回，下一轮自然补上；
+  // 快照之前的行一定已提交，不会「水位推过了数据却没拿到」。
+  if (typeof sinceSeq === 'number') {
+    const snapshot = currentSyncSeq();
+    const changes: SyncChanges = {
+      records: db
+        .prepare(
+          'SELECT uuid, family_id as familyId, user_id as userId, amount, category, type, note, date, timestamp, reimbursable, reimbursed, updated_at as updatedAt, deleted, sync_seq as syncSeq FROM records WHERE family_id = ? AND sync_seq > ? AND sync_seq <= ? ORDER BY sync_seq ASC',
+        )
+        .all(ledgerId, sinceSeq, snapshot) as never,
+      recurring: db
+        .prepare(
+          'SELECT uuid, family_id as familyId, user_id as userId, name, amount, type, category, frequency, day_of_week as dayOfWeek, day_of_month as dayOfMonth, month_of_year as monthOfYear, note, enabled, last_generated as lastGenerated, updated_at as updatedAt, deleted, sync_seq as syncSeq FROM recurring WHERE family_id = ? AND sync_seq > ? AND sync_seq <= ? ORDER BY sync_seq ASC',
+        )
+        .all(ledgerId, sinceSeq, snapshot) as never,
+      customCategories: db
+        .prepare(
+          'SELECT uuid, family_id as familyId, key, label, emoji, color, type, updated_at as updatedAt, deleted, sync_seq as syncSeq FROM custom_categories WHERE family_id = ? AND sync_seq > ? AND sync_seq <= ? ORDER BY sync_seq ASC',
+        )
+        .all(ledgerId, sinceSeq, snapshot) as never,
+    };
+    res.json({ serverTime: Date.now(), serverSeq: snapshot, changes });
+    return;
+  }
+
+  // 老客户端（不带 sinceSeq）：保持原时间戳增量行为，忽略 sync_seq。
   const changes: SyncChanges = {
     records: db
       .prepare(
@@ -166,13 +209,23 @@ router.post('/push', (req, res) => {
       invalidCounts[kind] = (invalidCounts[kind] ?? 0) + 1;
       return;
     }
-    const data = { ...p.data, updatedAt: Math.min(p.data.updatedAt, serverNow) };
+    const authorId = kind === 'records' ? resolveRecordAuthor(p.data.uuid, ledgerId, userId) : userId;
+    // 老客户端代生成周期流水被纠正作者时，把版本号推进到服务端当前时间：
+    // 生成方设备（旧版本）下次按 updated_at 做 LWW 时才会接受这条纠正；
+    // 否则它本地那份同 uuid 的行因为 updated_at 相等会一直保留错误记账人。
+    const correctedAuthor = kind === 'records' && authorId !== userId;
+    const data = {
+      ...p.data,
+      updatedAt: correctedAuthor ? serverNow : Math.min(p.data.updatedAt, serverNow),
+    };
+    // 每条尝试入库的变更分配序号；LWW 拒绝（changes=0）时序号留空号，不影响正确性。
+    const syncSeq = nextSyncSeq();
     const info =
       kind === 'records'
-        ? UPSERTS.records.run({ ...data, familyId: ledgerId, userId })
+        ? UPSERTS.records.run({ ...data, familyId: ledgerId, userId: authorId, syncSeq })
         : kind === 'recurring'
-          ? UPSERTS.recurring.run({ ...data, familyId: ledgerId, userId })
-          : UPSERTS.custom_categories.run({ ...data, familyId: ledgerId });
+          ? UPSERTS.recurring.run({ ...data, familyId: ledgerId, userId, syncSeq })
+          : UPSERTS.custom_categories.run({ ...data, familyId: ledgerId, syncSeq });
     if (info.changes > 0) applied++;
     else skipped++;
   };

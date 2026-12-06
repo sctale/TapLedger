@@ -54,7 +54,8 @@ db.exec(`
     reimbursable INTEGER NOT NULL DEFAULT 0,
     reimbursed INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
-    deleted INTEGER NOT NULL DEFAULT 0
+    deleted INTEGER NOT NULL DEFAULT 0,
+    sync_seq INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_records_family_updated ON records(family_id, updated_at);
   CREATE INDEX IF NOT EXISTS idx_records_family_date ON records(family_id, date);
@@ -75,7 +76,8 @@ db.exec(`
     enabled INTEGER NOT NULL DEFAULT 1,
     last_generated TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL,
-    deleted INTEGER NOT NULL DEFAULT 0
+    deleted INTEGER NOT NULL DEFAULT 0,
+    sync_seq INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_recurring_family_updated ON recurring(family_id, updated_at);
 
@@ -88,7 +90,8 @@ db.exec(`
     color TEXT NOT NULL DEFAULT '#90A4AE',
     type TEXT NOT NULL CHECK(type IN ('expense', 'income')),
     updated_at INTEGER NOT NULL,
-    deleted INTEGER NOT NULL DEFAULT 0
+    deleted INTEGER NOT NULL DEFAULT 0,
+    sync_seq INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_custom_cats_family_updated ON custom_categories(family_id, updated_at);
 
@@ -96,6 +99,13 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS app_flags (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+  );
+
+  -- 同步序号（v0.5.10）：增量拉取的游标不再使用客户端时钟/服务端时间，
+  -- 而是每次实际写入分配的全局单调序号，彻底消除「时钟偏差导致永久漏拉」。
+  CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
   );
 `);
 
@@ -131,6 +141,88 @@ if (!hasColumn('users', 'personal_family_id')) {
 if (!hasColumn('users', 'token_version')) {
   db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0');
 }
+
+// ===== 同步序号迁移（v0.5.10）=====
+// 老库没有 sync_seq：先补列，再按 updated_at 顺序回填序号，最后建索引。
+// 索引必须放在补列之后，否则老库会在 CREATE INDEX 时因列不存在直接崩启动。
+for (const table of ['records', 'recurring', 'custom_categories']) {
+  if (!hasColumn(table, 'sync_seq')) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0`);
+  }
+}
+db.exec(`
+  INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('seq', 0);
+  CREATE INDEX IF NOT EXISTS idx_records_family_sync ON records(family_id, sync_seq);
+  CREATE INDEX IF NOT EXISTS idx_recurring_family_sync ON recurring(family_id, sync_seq);
+  CREATE INDEX IF NOT EXISTS idx_custom_cats_family_sync ON custom_categories(family_id, sync_seq);
+`);
+
+/** 读取当前序号（pull 快照用；必须在查询数据前读取） */
+const stmtGetSyncSeq = db.prepare("SELECT value FROM sync_meta WHERE key = 'seq'");
+const stmtBumpSyncSeq = db.prepare("UPDATE sync_meta SET value = value + 1 WHERE key = 'seq'");
+
+export function currentSyncSeq(): number {
+  const row = stmtGetSyncSeq.get() as { value: number } | undefined;
+  return row?.value ?? 0;
+}
+
+/** 分配下一个序号（push 每条实际入库的变更调用一次；必须在同一事务内） */
+export function nextSyncSeq(): number {
+  stmtBumpSyncSeq.run();
+  return currentSyncSeq();
+}
+
+// 回填老库：所有 sync_seq=0 的行按 updated_at 顺序分配序号。
+// 幂等：全部行都有序号后不再写入（正常启动零开销）。
+function backfillSyncSeq(): void {
+  const tables = ['records', 'recurring', 'custom_categories'] as const;
+  const updates = {
+    records: db.prepare('UPDATE records SET sync_seq = ? WHERE uuid = ?'),
+    recurring: db.prepare('UPDATE recurring SET sync_seq = ? WHERE uuid = ?'),
+    custom_categories: db.prepare('UPDATE custom_categories SET sync_seq = ? WHERE uuid = ?'),
+  };
+  const tx = db.transaction(() => {
+    for (const table of tables) {
+      const rows = db
+        .prepare(`SELECT uuid FROM ${table} WHERE sync_seq = 0 ORDER BY updated_at ASC, rowid ASC`)
+        .all() as { uuid: string }[];
+      for (const row of rows) {
+        updates[table].run(nextSyncSeq(), row.uuid);
+      }
+    }
+  });
+  tx();
+}
+backfillSyncSeq();
+
+// 历史周期流水记账人纠正（v0.5.10 起随服务端升级执行）：
+// 周期流水的 uuid 是「规则 uuid@YYYY-MM-DD」的确定性格式，作者应始终是规则创建者。
+// 旧版本里任何成员的设备都可能代生成，作者被写成了「先打开 App 的人」。
+// 只改写确实错位的行；推进 updated_at 并分配新序号，让所有客户端都能拉到纠正结果。
+function repairRecurringRecordAuthors(): void {
+  const rows = db
+    .prepare(
+      `SELECT r.uuid AS uuid, rule.user_id AS ownerId
+       FROM records r
+       JOIN recurring rule
+         ON rule.family_id = r.family_id
+        AND rule.uuid = substr(r.uuid, 1, length(r.uuid) - 11)
+       WHERE r.uuid GLOB '*@[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+         AND rule.user_id > 0
+         AND r.user_id <> rule.user_id`,
+    )
+    .all() as { uuid: string; ownerId: number }[];
+  if (rows.length === 0) return;
+  const now = Date.now();
+  const update = db.prepare('UPDATE records SET user_id = ?, updated_at = ?, sync_seq = ? WHERE uuid = ?');
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      update.run(row.ownerId, now, nextSyncSeq(), row.uuid);
+    }
+  });
+  tx();
+}
+repairRecurringRecordAuthors();
 
 // 生成 6 位大写字母数字邀请码（避开易混淆字符；CSPRNG，公网可达时抗预测/爆破）
 export function genInviteCode(): string {

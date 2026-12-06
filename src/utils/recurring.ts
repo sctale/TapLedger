@@ -1,5 +1,11 @@
 import type { LedgerRecord, RecurringRule } from '../types';
-import { addRecord, getRecurringRules, setRecurringLastGenerated, getSetting } from '../database/ledgerDB';
+import {
+  addRecord,
+  claimUnownedRecurringRules,
+  getRecurringRules,
+  setRecurringLastGenerated,
+  getSetting,
+} from '../database/ledgerDB';
 import { SETTING_KEYS } from '../constants';
 import { formatDate } from './dateUtils';
 
@@ -45,15 +51,21 @@ function previousDueDate(rule: RecurringRule, today: Date, notBefore: Date): Dat
 // 检查并生成到期的周期记账（App 启动 / 首页挂载时调用）
 // 返回本次生成的记录数
 export async function runRecurringCheck(): Promise<number> {
-  const rules = await getRecurringRules();
   const today = new Date();
-  let generated = 0;
   // 周期记录归属当前登录用户（未登录时为 0，家庭账本中能正确显示记账人）
   const uidStr = await getSetting(SETTING_KEYS.SYNC_USER_ID);
   const syncUserId = Number(uidStr ?? '0') || 0;
 
+  // v0.12.2：规则固定到成员。登录后先把旧版本留下的无主规则（user_id=0）
+  // 认领给当前账号，再只生成「自己的」规则；家庭账本里别人的规则不在本机生成。
+  if (syncUserId > 0) await claimUnownedRecurringRules(syncUserId);
+  const rules = await getRecurringRules();
+
+  let generated = 0;
   for (const rule of rules) {
     if (!rule.enabled) continue;
+    // 已归属他人 → 跳过（未登录时 syncUserId=0，也不代生成有主规则）
+    if (rule.userId > 0 && rule.userId !== syncUserId) continue;
     const due = previousDueDate(rule, today, new Date(rule.createdAt));
     if (!due) continue;
     const dueStr = formatDate(due);
@@ -61,12 +73,15 @@ export async function runRecurringCheck(): Promise<number> {
     if (rule.lastGenerated && dueStr <= rule.lastGenerated) continue;
 
     // 生成记录（仅生成最近一个到期日，不补历史，避免刷屏）
-    // uuid 由「规则 + 到期日」决定：同一台规则在两台设备上各自到期生成时，
+    // uuid 由「规则 + 到期日」决定：同一账号两台设备各自到期生成时，
     // 服务端按 uuid 做 LWW upsert 只会留一条（此前 last_generated 是设备本地状态，
     // 两台设备都在同步前生成 → 房租这类订阅会被记两次）。
+    // 记账人必须是规则创建者：成员设备不会走到这里（上面已跳过），
+    // 同账号多设备生成也保持同一作者。
     const deterministic = rule.uuid.length <= 52 ? `${rule.uuid}@${dueStr}` : '';
+    const ownerId = rule.userId > 0 ? rule.userId : syncUserId;
     await addRecord(rule.amount, rule.category, rule.type, dueStr, rule.note || rule.name, false, {
-      userId: syncUserId,
+      userId: ownerId,
       ...(deterministic ? { uuid: deterministic } : {}),
     });
     await setRecurringLastGenerated(rule.id, dueStr);

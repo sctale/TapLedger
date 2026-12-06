@@ -316,7 +316,8 @@ export const SETTING_KEYS = {
   SYNC_USER_DISPLAY: 'sync.user_display',
   SYNC_USER_AVATAR: 'sync.user_avatar',
   SYNC_FAMILY_NAME: 'sync.family_name', // 家庭名（管理页摘要显示用；空=未入家庭）
-  SYNC_LAST_PULL_AT: 'sync.last_pull_at', // 服务端时间光标
+  SYNC_LAST_PULL_AT: 'sync.last_pull_at', // 服务端时间光标（老服务端回落用）
+  SYNC_LAST_PULL_SEQ: 'sync.last_pull_seq', // 服务端序号光标（v0.12.2；按账本拼后缀）
   SYNC_LAST_PUSH_AT: 'sync.last_push_at', // 本地 updated_at 水位
   SYNC_LAST_SYNC_TIME: 'sync.last_sync_time', // 上次同步完成的人类时间戳
   SYNC_MEMBERS_JSON: 'sync.members_json', // 家庭成员缓存（v0.5 记账人标识）

@@ -599,6 +599,19 @@ export async function getRecurringRules(): Promise<RecurringRule[]> {
   return rows.map(mapRule);
 }
 
+// v0.12.2：周期规则归属创建者。旧版本创建规则时没有写入 user_id（=0），
+// 登录后把无主规则一次性认领给当前账号；推进 updated_at 让归属随同步上传。
+// 已归属的规则（user_id>0）绝不被改写。
+export async function claimUnownedRecurringRules(userId: number): Promise<number> {
+  if (!(userId > 0)) return 0;
+  const database = await getDB();
+  const res = await database.runAsync(
+    'UPDATE recurring_rules SET user_id = ?, updated_at = ? WHERE user_id = 0 AND deleted = 0',
+    [userId, Date.now()],
+  );
+  return res.changes;
+}
+
 // 周期规则创建入参（同步字段可选，本地新建自动生成）
 export interface RecurringRuleInput {
   name: string;

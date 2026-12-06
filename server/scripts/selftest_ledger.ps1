@@ -1,4 +1,4 @@
-# TapLedger dual-ledger (personal/family) + account system self-test
+﻿# TapLedger dual-ledger (personal/family) + account system self-test
 $BASE = 'http://localhost:8421'
 $ErrorActionPreference = 'Stop'
 function Step($name) { Write-Host ""
@@ -90,6 +90,76 @@ $missed = $false
 try { PostJ "$BASE/api/sync/pull" $hdrDad '{"since":0}' | Out-Null } catch { $missed = $true }
 Write-Host "missing ledgerId rejected=$missed"
 if (-not $missed) { throw 'missing ledgerId not rejected' }
+
+Step '12. seq cursor: skewed client clock still reachable'
+$basePull = PostJ "$BASE/api/sync/pull" $hdrMom "{`"sinceSeq`":0,`"ledgerId`":$fid}"
+$baseSeq = $basePull.serverSeq
+if ($null -eq $baseSeq) { throw 'server did not return serverSeq (seq protocol missing)' }
+Write-Host "baseSeq=$baseSeq"
+
+# 模拟手机时间慢 1 小时的成员推送：旧协议按 updated_at > since 会永久漏掉
+$skewedAt = $now - 3600000
+$skewPush = @{
+    ledgerId = $fid
+    records  = @(@{ uuid = 'rec-skew-0001'; amount = 12.5; category = 'food'; type = 'expense'; note = 'slow clock'; date = '2026-08-17'; timestamp = $skewedAt; reimbursable = 0; reimbursed = 0; updatedAt = $skewedAt; deleted = 0 })
+} | ConvertTo-Json -Depth 5
+$skewRes = PostJ "$BASE/api/sync/push" $hdrMom $skewPush
+if ($skewRes.applied -ne 1) { throw 'skewed-clock push failed' }
+
+# 旧时间戳模式（水位已过）确实看不到——复现原缺陷，证明测试前提成立
+$legacyPull = PostJ "$BASE/api/sync/pull" $hdrDad "{`"since`":$now,`"ledgerId`":$fid}"
+if (@($legacyPull.changes.records | Where-Object { $_.uuid -eq 'rec-skew-0001' }).Count -gt 0) {
+    throw 'legacy timestamp pull unexpectedly saw skewed record (precondition broken)'
+}
+Write-Host 'legacy timestamp mode missed it as expected'
+
+# 序号模式必须能拉到，且记账人正确
+$seqPull = PostJ "$BASE/api/sync/pull" $hdrDad "{`"sinceSeq`":$baseSeq,`"ledgerId`":$fid}"
+$skewRec = @($seqPull.changes.records | Where-Object { $_.uuid -eq 'rec-skew-0001' })
+if ($skewRec.Count -ne 1) { throw 'seq pull missed skewed record' }
+if ($skewRec[0].userId -ne $mom.user.id) { throw 'seq pull lost author of skewed record' }
+Write-Host "seq pull recovered it, author=$($skewRec[0].userId)"
+
+# 游标是增量的：同一 serverSeq 再拉为空；推新记录后只返回新增那条
+$cursor = $seqPull.serverSeq
+$emptyPull = PostJ "$BASE/api/sync/pull" $hdrDad "{`"sinceSeq`":$cursor,`"ledgerId`":$fid}"
+if (@($emptyPull.changes.records).Count -ne 0) { throw 'seq cursor not incremental (expected empty)' }
+$now2 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$newPush = @{
+    ledgerId = $fid
+    records  = @(@{ uuid = 'rec-seq-0002'; amount = 8; category = 'food'; type = 'expense'; note = 'after cursor'; date = '2026-08-18'; timestamp = $now2; reimbursable = 0; reimbursed = 0; updatedAt = $now2; deleted = 0 })
+} | ConvertTo-Json -Depth 5
+PostJ "$BASE/api/sync/push" $hdrDad $newPush | Out-Null
+$nextPull = PostJ "$BASE/api/sync/pull" $hdrDad "{`"sinceSeq`":$cursor,`"ledgerId`":$fid}"
+if (@($nextPull.changes.records | Where-Object { $_.uuid -eq 'rec-seq-0002' }).Count -ne 1) {
+    throw 'seq cursor missed new record'
+}
+Write-Host "cursor $cursor -> new records=$(@($nextPull.changes.records).Count)"
+
+Step '13. recurring record author forced to rule creator'
+# 爸爸创建周期规则
+$rulePush = @{
+    ledgerId  = $fid
+    recurring = @(@{ uuid = 'rule-rent-0001'; name = 'Rent'; amount = 3000; type = 'expense'; category = 'housing'; frequency = 'monthly'; dayOfWeek = 0; dayOfMonth = 1; monthOfYear = 1; note = ''; enabled = 1; lastGenerated = ''; updatedAt = $now; deleted = 0 })
+} | ConvertTo-Json -Depth 5
+$ruleRes = PostJ "$BASE/api/sync/push" $hdrDad $rulePush
+if ($ruleRes.applied -ne 1) { throw 'rule push failed' }
+
+# 模拟老客户端：妈妈的设备替爸爸的规则生成流水并以自己身份推送
+$wrongPush = @{
+    ledgerId = $fid
+    records  = @(@{ uuid = 'rule-rent-0001@2026-12-01'; amount = 3000; category = 'housing'; type = 'expense'; note = 'Rent'; date = '2026-12-01'; timestamp = $now; reimbursable = 0; reimbursed = 0; updatedAt = $now; deleted = 0 })
+} | ConvertTo-Json -Depth 5
+$wrongRes = PostJ "$BASE/api/sync/push" $hdrMom $wrongPush
+if ($wrongRes.applied -ne 1) { throw 'impersonated recurring push failed' }
+
+$authorPull = PostJ "$BASE/api/sync/pull" $hdrDad "{`"sinceSeq`":0,`"ledgerId`":$fid}"
+$rentRec = @($authorPull.changes.records | Where-Object { $_.uuid -eq 'rule-rent-0001@2026-12-01' })
+if ($rentRec.Count -ne 1) { throw 'recurring record missing after pull' }
+if ($rentRec[0].userId -ne $dad.user.id) {
+    throw "recurring record author wrong: got $($rentRec[0].userId), expect $($dad.user.id)"
+}
+Write-Host "recurring author=$($rentRec[0].userId) (expect $($dad.user.id))"
 
 Write-Host ""
 Write-Host 'PASS: dual-ledger + account system self-test OK' -ForegroundColor Green

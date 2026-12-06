@@ -387,12 +387,24 @@ export async function runSync(): Promise<SyncResult> {
     }
 
     // --- pull ---
-    const lastPullStr = await getSetting(watermarkKey(SETTING_KEYS.SYNC_LAST_PULL_AT, ledgerId));
+    const pullKey = watermarkKey(SETTING_KEYS.SYNC_LAST_PULL_AT, ledgerId);
+    const pullSeqKey = watermarkKey(SETTING_KEYS.SYNC_LAST_PULL_SEQ, ledgerId);
+    const [lastPullStr, lastPullSeqStr] = await Promise.all([getSetting(pullKey), getSetting(pullSeqKey)]);
     const lastPullAt = Number(lastPullStr ?? '0') || 0;
-    const pullRes = await apiSyncPull(config.baseUrl, config.token, lastPullAt, ledgerId);
+    // v0.12.2：首次没有序号水位 → 从 0 全量补拉一次（LWW 幂等），
+    // 把历史上因设备时钟偏差/推送竞态漏掉的流水补回来。
+    // 老服务端不认 sinceSeq 也不返回 serverSeq，下面自动回落时间戳水位。
+    const sinceSeq = Number(lastPullSeqStr ?? '0') || 0;
+    const pullRes = await apiSyncPull(config.baseUrl, config.token, lastPullAt, ledgerId, sinceSeq);
     const serverTime = pullRes.serverTime || Date.now();
     const pulled = await applyPullChanges(pullRes.changes, serverTime, ledgerId);
-    await saveSetting(watermarkKey(SETTING_KEYS.SYNC_LAST_PULL_AT, ledgerId), String(serverTime));
+    // 时间戳水位继续维护：服务端被回滚/降级到老版本时仍有可用游标
+    await saveSetting(pullKey, String(serverTime));
+    // 只有服务端确认支持序号（返回 serverSeq）才推进序号水位；
+    // 老服务端的响应没有该字段 → 下次仍发 sinceSeq=0，等升级后自然全量补拉。
+    if (typeof pullRes.serverSeq === 'number') {
+      await saveSetting(pullSeqKey, String(pullRes.serverSeq));
+    }
     await saveSetting(SETTING_KEYS.SYNC_LAST_SYNC_TIME, String(Date.now()));
 
     // v0.11.21：时钟超前设备的「未来时间」善后。

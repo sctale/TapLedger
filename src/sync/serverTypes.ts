@@ -12,6 +12,7 @@ export interface SyncRecordDTO {
   reimbursed: number;
   updatedAt: number;
   deleted: number;
+  syncSeq?: number; // v0.5.10 服务端序号模式下返回
 }
 
 export interface SyncRecurringDTO {
@@ -30,6 +31,7 @@ export interface SyncRecurringDTO {
   lastGenerated: string;
   updatedAt: number;
   deleted: number;
+  syncSeq?: number;
 }
 
 export interface SyncCustomCategoryDTO {
@@ -41,12 +43,20 @@ export interface SyncCustomCategoryDTO {
   type: 'expense' | 'income';
   updatedAt: number;
   deleted: number;
+  syncSeq?: number;
 }
 
 export interface SyncChanges {
   records: SyncRecordDTO[];
   recurring: SyncRecurringDTO[];
   customCategories: SyncCustomCategoryDTO[];
+}
+
+// pull 响应：serverSeq 存在 = 服务端支持序号游标（v0.5.10+）；不存在 = 老服务端，回落时间戳
+export interface SyncPullResponse {
+  serverTime: number;
+  serverSeq?: number;
+  changes: SyncChanges;
 }
 
 export interface AuthUser {

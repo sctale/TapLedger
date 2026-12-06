@@ -15,6 +15,7 @@ import {
   saveSetting,
   setActiveLedgerId as setDbActiveLedgerId,
   setCustomCategoriesCache,
+  claimUnownedRecurringRules,
 } from '../../database/ledgerDB';
 import { hapticError, hapticLight, hapticSuccess } from '../../utils/haptics';
 import { useToast } from '../../hooks/useToast';
@@ -38,6 +39,18 @@ function formatSyncTime(ts: number): string {
   const d = new Date(ts);
   const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+// 服务端版本低于 target → true（用于提示升级同步序号协议，v0.5.10 起）
+function versionLessThan(version: string, target: string): boolean {
+  const a = version.split('.').map((n) => Number(n) || 0);
+  const b = target.split('.').map((n) => Number(n) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) return av < bv;
+  }
+  return false;
 }
 
 // 本页补充样式（sharedStyles 未覆盖的同步专属键，值与原 ManageScreen styles 一致）
@@ -73,6 +86,12 @@ const extraStyles = StyleSheet.create({
     fontSize: FONT_SIZE.sm,
     color: COLORS.accent,
     fontWeight: '700',
+  },
+  serverWarnText: {
+    fontSize: FONT_SIZE.xs,
+    color: COLORS.danger,
+    lineHeight: 17,
+    marginTop: SPACING.sm,
   },
   serverCancelBtn: {
     paddingVertical: 4,
@@ -345,6 +364,12 @@ export default function SyncScreen() {
       ]);
       // 本地历史记录归属当前用户
       await claimLocalRecordsAsUser(user.id);
+      // v0.12.2：旧版本创建的无主周期规则也认领给当前账号（规则固定到成员）
+      try {
+        await claimUnownedRecurringRules(user.id);
+      } catch {
+        // 认领失败不影响登录；下一次周期检查还会再试
+      }
       setSyncToken(token);
       setLoggedName(user.displayName);
       setLoggedAvatar(user.avatarEmoji);
@@ -706,6 +731,12 @@ export default function SyncScreen() {
             ) : null}
           </View>
         )}
+
+        {serverOnline && serverVer && versionLessThan(serverVer, '0.5.10') ? (
+          <Text style={styles.serverWarnText}>
+            服务端 v{serverVer} 较旧：家庭同步仍可能漏记录。请把 NAS 镜像升级到 0.5.10 及以上。
+          </Text>
+        ) : null}
 
         {serverUrl ? (
           syncToken ? (

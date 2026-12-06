@@ -69,7 +69,7 @@ export default function ManageScreen({ active }: Props) {
   // 主页摘要加载：各板块计数 + 同步状态（一次并行读齐）
   const loadSummary = useCallback(async () => {
     try {
-      const [rules, cats, budget, cfg, name, family, serverUrl] = await Promise.all([
+      const [rules, cats, budget, cfg, name, family, serverUrl, uidRaw] = await Promise.all([
         getRecurringRules(),
         getCustomCategories(),
         getSetting(SETTING_KEYS.MONTHLY_BUDGET),
@@ -77,8 +77,11 @@ export default function ManageScreen({ active }: Props) {
         getSetting(SETTING_KEYS.SYNC_USER_DISPLAY), // 登录昵称（摘要显示用）
         getSetting(SETTING_KEYS.SYNC_FAMILY_NAME), // 家庭名（摘要显示用）
         getSetting(SETTING_KEYS.SYNC_SERVER_URL), // 区分「已连接未登录」与「未配置」
+        getSetting(SETTING_KEYS.SYNC_USER_ID), // 周期规则按创建者过滤（v0.12.2）
       ]);
-      setRuleCount(rules.length);
+      // 周期记账固定到成员：摘要计数与周期页列表口径一致，不算家人的规则
+      const uid = Number(uidRaw ?? '0') || 0;
+      setRuleCount(uid > 0 ? rules.filter((r) => r.userId === 0 || r.userId === uid).length : rules.length);
       setCatCount(cats.length);
       setBudgetStr(budget ?? '');
       if (cfg) {

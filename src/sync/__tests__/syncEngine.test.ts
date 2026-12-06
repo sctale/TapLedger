@@ -182,7 +182,7 @@ describe('runSync ledger scope', () => {
 
     const result = await runSync();
     expect(result.ok).toBe(true);
-    expect(mocks.apiSyncPull).toHaveBeenCalledWith('http://server', 'token', 0, 1);
+    expect(mocks.apiSyncPull).toHaveBeenCalledWith('http://server', 'token', 0, 1, 0);
     expect(settings.get(SETTING_KEYS.SYNC_ACTIVE_LEDGER_ID)).toBe('1');
   });
 
@@ -255,7 +255,7 @@ describe('runSync ledger scope', () => {
 
     const result = await runSync();
     expect(result.ok).toBe(true);
-    expect(mocks.apiSyncPull).toHaveBeenCalledWith('http://server', 'token', 0, 1);
+    expect(mocks.apiSyncPull).toHaveBeenCalledWith('http://server', 'token', 0, 1, 0);
   });
 
   it('旧家庭账本只全量补拉一次，不重置 push 水位', async () => {
@@ -273,5 +273,38 @@ describe('runSync ledger scope', () => {
     expect(sinceValues).toEqual([0, 1000]);
     expect(settings.get('sync.last_push_at.1')).toBe('777');
     expect(settings.get('sync.family_pull_rescan_v1.1')).toBe('1');
+  });
+
+  it('服务端支持序号时：首次从 0 全量，之后按 serverSeq 增量', async () => {
+    const seqCalls: (number | undefined)[] = [];
+    mocks.apiSyncPull.mockImplementation(
+      async (_base: string, _token: string, _since: number, _ledgerId: number, sinceSeq?: number) => {
+        seqCalls.push(sinceSeq);
+        return {
+          serverTime: 2000,
+          serverSeq: 7,
+          changes: { records: [], recurring: [], customCategories: [] },
+        };
+      },
+    );
+
+    await runSync();
+    expect(settings.get('sync.last_pull_seq.1')).toBe('7');
+    expect(settings.get('sync.last_pull_at.1')).toBe('2000');
+
+    await runSync();
+    expect(seqCalls).toEqual([0, 7]);
+  });
+
+  it('老服务端无 serverSeq：不写序号水位，继续维护时间戳水位', async () => {
+    mocks.apiSyncPull.mockResolvedValue({
+      serverTime: 3000,
+      changes: { records: [], recurring: [], customCategories: [] },
+    });
+
+    await runSync();
+
+    expect(settings.has('sync.last_pull_seq.1')).toBe(false);
+    expect(settings.get('sync.last_pull_at.1')).toBe('3000');
   });
 });

@@ -1,7 +1,15 @@
 // 后端 API 客户端：fetch 封装 + token 注入 + 超时 + 错误语义化
 import { SETTING_KEYS } from '../constants';
 import { getSetting } from '../database/ledgerDB';
-import type { AuthUser, FamilyInfo, FamilyMember, LedgerInfo, PushResult, SyncChanges } from './serverTypes';
+import type {
+  AuthUser,
+  FamilyInfo,
+  FamilyMember,
+  LedgerInfo,
+  PushResult,
+  SyncChanges,
+  SyncPullResponse,
+} from './serverTypes';
 
 export class ApiError extends Error {
   status: number;
@@ -153,10 +161,19 @@ export async function apiGetLedgers(baseUrl: string, token: string) {
 
 // ===== 同步 =====
 
-export async function apiSyncPull(baseUrl: string, token: string, since: number, ledgerId: number) {
-  return request<{ serverTime: number; changes: SyncChanges }>(baseUrl, '/api/sync/pull', {
+// v0.12.2：带 sinceSeq 时走服务端序号游标（与设备时钟解耦）；
+// 老服务端会忽略未知字段、不返回 serverSeq，调用方据此回落到时间戳模式。
+export async function apiSyncPull(
+  baseUrl: string,
+  token: string,
+  since: number,
+  ledgerId: number,
+  sinceSeq?: number,
+) {
+  const body = typeof sinceSeq === 'number' ? { since, sinceSeq, ledgerId } : { since, ledgerId };
+  return request<SyncPullResponse>(baseUrl, '/api/sync/pull', {
     method: 'POST',
-    body: { since, ledgerId },
+    body,
     token,
   });
 }

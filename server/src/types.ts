@@ -17,6 +17,7 @@ export interface SyncRecord {
   reimbursed: number; // 0/1
   updatedAt: number;
   deleted: number; // 0/1
+  syncSeq?: number; // v0.5.10：序号模式下拉取返回
 }
 
 export interface SyncRecurring {
@@ -36,6 +37,7 @@ export interface SyncRecurring {
   lastGenerated: string;
   updatedAt: number;
   deleted: number;
+  syncSeq?: number;
 }
 
 export interface SyncCustomCategory {
@@ -48,6 +50,7 @@ export interface SyncCustomCategory {
   type: RecordType;
   updatedAt: number;
   deleted: number;
+  syncSeq?: number;
 }
 
 // ===== API 载荷 =====

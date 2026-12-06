@@ -10,11 +10,19 @@ import {
   Text,
   View,
 } from 'react-native';
-import { COLORS, LEDGER_EVENTS, RECURRING_FREQUENCIES, SPACING, findCategory } from '../../constants';
+import {
+  COLORS,
+  LEDGER_EVENTS,
+  RECURRING_FREQUENCIES,
+  SETTING_KEYS,
+  SPACING,
+  findCategory,
+} from '../../constants';
 import {
   addRecurringRule,
   deleteRecurringRule,
   getRecurringRules,
+  getSetting,
   updateRecurringRule,
   type RecurringRuleInput,
 } from '../../database/ledgerDB';
@@ -39,14 +47,18 @@ export default function RecurringScreen() {
   const [rules, setRules] = useState<RecurringRule[]>([]);
   const [ruleModal, setRuleModal] = useState(false);
   const [editingRule, setEditingRule] = useState<RecurringRule | null>(null);
+  // 当前账号 ID：规则固定到成员，列表只显示自己的（0=未登录，本地模式全部显示）
+  const [currentUserId, setCurrentUserId] = useState(0);
 
   const { showToast } = useToast();
 
-  // 自加载：规则
+  // 自加载：规则（家庭账本里过滤掉家人创建的规则）
   const reload = useCallback(async () => {
     try {
-      const rs = await getRecurringRules();
-      setRules(rs);
+      const [rs, uidRaw] = await Promise.all([getRecurringRules(), getSetting(SETTING_KEYS.SYNC_USER_ID)]);
+      const uid = Number(uidRaw ?? '0') || 0;
+      setCurrentUserId(uid);
+      setRules(uid > 0 ? rs.filter((r) => r.userId === 0 || r.userId === uid) : rs);
     } catch {
       // 加载失败保持现状
     }
@@ -87,7 +99,15 @@ export default function RecurringScreen() {
           });
           showToast('周期记账已更新');
         } else {
-          await addRecurringRule({ ...values, name: values.name.trim(), lastGenerated: '' });
+          // v0.12.2：新建规则立即落创建者，不再等同步时由服务端补作者
+          const uidRaw = await getSetting(SETTING_KEYS.SYNC_USER_ID);
+          const uid = Number(uidRaw ?? '0') || 0;
+          await addRecurringRule({
+            ...values,
+            name: values.name.trim(),
+            lastGenerated: '',
+            userId: uid,
+          });
           showToast('周期记账已添加');
         }
         hapticSuccess();
@@ -220,6 +240,11 @@ export default function RecurringScreen() {
           >
             <Text style={styles.actionBtnText}>＋ 添加周期记账</Text>
           </Pressable>
+          {currentUserId > 0 ? (
+            <Text style={[styles.hint, { marginTop: SPACING.sm }]}>
+              周期记账固定到成员：这里只显示我的规则，家人的规则不会在本机显示，也不会代生成流水。
+            </Text>
+          ) : null}
         </View>
       </ScrollView>
       <RuleModal
