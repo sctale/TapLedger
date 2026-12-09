@@ -2,7 +2,7 @@
 
 日期：2026-12-06
 基线：`main@8cd2921`（app v0.12.1 / server v0.5.9）
-状态：已实现，随 v0.12.3 发布（含首次全量补拉期间页面加载失败的加固）
+状态：已实现，随 v0.12.3 / v0.12.4 发布（含首次全量补拉期间页面加载失败的加固）
 
 ## 1. 问题陈述
 
@@ -139,3 +139,7 @@
 - [x] 真机双账号复测：用户确认同步与周期归属问题解决，同意发正式版
 - [x] 正式版发布 + SCTale 工坊同步：v0.12.3（Release 资产 sha256 `a79c3c21…632488`，
       与本地构建一致；工坊线上已切到 0.12.3）
+- [x] 后续修复随 v0.12.4 发布：Android 并发查询触发 expo-sqlite 原生错误
+      `NativeDatabase.prepareAsync ... Cannot use shared object that was already released`。
+      改为数据库语句级串行队列（含事务 BEGIN/COMMIT），新增并发回归测试（全套 57 项）；
+      Release 资产 sha256 `3d49a69a…ee6987a` 与本地一致，工坊已切到 0.12.4
