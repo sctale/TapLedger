@@ -14,6 +14,62 @@ const DB_NAME = 'tapledger.db';
 let db: SQLite.SQLiteDatabase | null = null;
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 
+// ===== v0.12.4：语句级串行队列 =====
+// expo-sqlite 在 Android 上并发 prepare/finalize 会触发原生错误：
+//   "NativeDatabase.prepareAsync ... Cannot use shared object that was already released"
+// 统计页 Promise.all 一次发 7 条查询、明细发 3 条，与同步写入叠加就撞上。
+// 所有语句级操作在 JS 层排队串行执行；Promise.all 仍可并行等待结果，只是底层逐条跑。
+let dbQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueDb<T>(op: () => Promise<T>): Promise<T> {
+  const run = dbQueue.then(op, op);
+  dbQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+// 给原生数据库套一层「串行执行」代理；事务的 BEGIN/COMMIT 也走队列。
+function serializeDatabase(raw: SQLite.SQLiteDatabase): SQLite.SQLiteDatabase {
+  const queuedMethods = new Set(['execAsync', 'runAsync', 'getAllAsync', 'getFirstAsync']);
+  return new Proxy(raw, {
+    get(target, prop) {
+      if (typeof prop === 'string' && queuedMethods.has(prop)) {
+        const fn = (target as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[prop];
+        return (...args: unknown[]) => enqueueDb(() => fn.apply(target, args));
+      }
+      if (prop === 'withTransactionAsync') {
+        return async (task: () => Promise<void>) => {
+          await enqueueDb(() => target.execAsync('BEGIN'));
+          try {
+            await task();
+          } catch (e) {
+            try {
+              await enqueueDb(() => target.execAsync('ROLLBACK'));
+            } catch {
+              // 回滚失败时保留原始异常
+            }
+            throw e;
+          }
+          try {
+            await enqueueDb(() => target.execAsync('COMMIT'));
+          } catch (e) {
+            try {
+              await enqueueDb(() => target.execAsync('ROLLBACK'));
+            } catch {
+              // 保留原始异常
+            }
+            throw e;
+          }
+        };
+      }
+      const value = (target as unknown as Record<string | symbol, unknown>)[prop];
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  }) as SQLite.SQLiteDatabase;
+}
+
 // 获取数据库实例（单例；同步引擎共用）
 export async function getDB(): Promise<SQLite.SQLiteDatabase> {
   if (db) return db;
@@ -21,7 +77,7 @@ export async function getDB(): Promise<SQLite.SQLiteDatabase> {
     dbPromise = SQLite.openDatabaseAsync(DB_NAME);
   }
   try {
-    db = await dbPromise;
+    db = serializeDatabase(await dbPromise);
     return db;
   } catch (e) {
     db = null;

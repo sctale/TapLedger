@@ -1,5 +1,12 @@
 # 更新日志
 
+## [0.12.4] - 2026-12-06
+
+### 修复（明细/统计/数据管理页偶发加载失败）
+
+- **数据库语句串行队列**：页面的 `Promise.all` 会并发发起多条查询，与同步写入叠加时 expo-sqlite 在 Android 原生层会抛 `NativeDatabase.prepareAsync ... Cannot use shared object that was already released`。现在所有语句级操作在 JS 层排队串行执行（页面仍可并行等待结果），事务的 `BEGIN/COMMIT` 同样走队列；新增并发回归测试
+- 保留 0.12.3 的分批补拉、WAL/busy_timeout 与加载失败原因提示
+
 ## [0.12.3] - 2026-12-06
 
 ### 修复（家庭同步偶尔看不到/看不全家人的记账）
