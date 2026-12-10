@@ -53,12 +53,6 @@ export default function App() {
       } catch {
         // 初始化失败也放行，页面会自行兜底
       }
-      // 周期记账：检查并生成到期记录
-      try {
-        await runRecurringCheck();
-      } catch {
-        // 静默
-      }
       // 本地优先：先渲染 UI 再后台同步（runSync 内部自检配置，
       // 未配置同步则跳过；完成后广播 SYNC_DONE，各页面自行刷新）
       setDbReady(true);
@@ -68,7 +62,15 @@ export default function App() {
         } catch {
           // 静默
         }
-        syncInBackground();
+        // v0.12.5：先完成一轮同步，把家人已生成/编辑过的周期流水拉到本地，再检查到期生成。
+        // 否则冷启动会在拉取前抢先按规则原值生成，覆盖掉别人刚改过的金额/内容。
+        await syncInBackground();
+        try {
+          const generated = await runRecurringCheck();
+          if (generated > 0) DeviceEventEmitter.emit(LEDGER_EVENTS.RECORDED);
+        } catch {
+          // 静默
+        }
       })();
     })();
   }, []);

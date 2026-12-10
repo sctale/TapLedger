@@ -3,6 +3,7 @@ import {
   addRecord,
   claimUnownedRecurringRules,
   getRecurringRules,
+  hasRecordWithUuid,
   setRecurringLastGenerated,
   getSetting,
 } from '../database/ledgerDB';
@@ -79,6 +80,12 @@ export async function runRecurringCheck(): Promise<number> {
     // 记账人必须是规则创建者：成员设备不会走到这里（上面已跳过），
     // 同账号多设备生成也保持同一作者。
     const deterministic = rule.uuid.length <= 52 ? `${rule.uuid}@${dueStr}` : '';
+    // v0.12.5：同一到期日的流水已存在（被用户改过金额/内容，甚至已删除）时绝不再生成，
+    // 否则另一台 last_generated 尚未同步的设备会用规则原值把它覆盖回去。
+    if (deterministic && (await hasRecordWithUuid(deterministic))) {
+      await setRecurringLastGenerated(rule.id, dueStr);
+      continue;
+    }
     const ownerId = rule.userId > 0 ? rule.userId : syncUserId;
     await addRecord(rule.amount, rule.category, rule.type, dueStr, rule.note || rule.name, false, {
       userId: ownerId,

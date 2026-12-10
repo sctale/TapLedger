@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { getDB } from '../ledgerDB';
+import { deleteRecord, getDB, updateRecord } from '../ledgerDB';
 
 // expo-sqlite 在 Node 单测里不可用：用假原生库验证「语句串行队列」本身。
 const fake = vi.hoisted(() => {
@@ -22,12 +22,12 @@ const fake = vi.hoisted(() => {
       events.push(sql);
       await delay(1);
     }),
-    runAsync: vi.fn(async () => {
+    runAsync: vi.fn(async (_sql: string, _params?: unknown[]) => {
       events.push('run');
       return track(async () => ({ changes: 1, lastInsertRowId: 1 }));
     }),
-    getAllAsync: vi.fn(async () => track(async () => [])),
-    getFirstAsync: vi.fn(async () => track(async () => null)),
+    getAllAsync: vi.fn(async (_sql: string) => track(async () => [])),
+    getFirstAsync: vi.fn(async (_sql: string) => track(async () => null)),
   };
   return {
     raw,
@@ -76,5 +76,26 @@ describe('数据库语句串行队列', () => {
     ).rejects.toThrow('boom');
     expect(fake.events[0]).toBe('BEGIN');
     expect(fake.events.at(-1)).toBe('ROLLBACK');
+  });
+
+  it('编辑/删除记录时版本号用 MAX(当前, 原版本+1)，只增不减', async () => {
+    await getDB();
+    fake.reset();
+
+    await updateRecord(1, {
+      amount: 1,
+      category: 'food',
+      type: 'expense',
+      note: '',
+      reimbursable: false,
+      date: '2026-12-09',
+      timestamp: 1,
+    });
+    const updateSql = vi.mocked(fake.raw.runAsync).mock.calls.at(-1)?.[0] as string;
+    expect(updateSql).toContain('MAX(?, updated_at + 1)');
+
+    await deleteRecord(2);
+    const deleteSql = vi.mocked(fake.raw.runAsync).mock.calls.at(-1)?.[0] as string;
+    expect(deleteSql).toContain('MAX(?, updated_at + 1)');
   });
 });

@@ -413,10 +413,12 @@ export async function addRecord(
 // 删除一笔记录（墓碑软删除，同步后全家一致）
 export async function deleteRecord(id: number): Promise<void> {
   const database = await getDB();
-  await database.runAsync('UPDATE ledger_records SET deleted = 1, updated_at = ? WHERE id = ?', [
-    Date.now(),
-    id,
-  ]);
+  // v0.12.5：版本号只增不减。服务端历史纠正可能把 updated_at 抬到设备时钟之后，
+  // 若这里直接写 Date.now() 会反而变小 → 推送被判旧、随后被拉取覆盖（删除“复活”）。
+  await database.runAsync(
+    'UPDATE ledger_records SET deleted = 1, updated_at = MAX(?, updated_at + 1) WHERE id = ?',
+    [Date.now(), id],
+  );
 }
 
 // 编辑一笔记录（明细页点击编辑用，v0.10）
@@ -437,7 +439,8 @@ export async function updateRecord(
   const database = await getDB();
   await database.runAsync(
     `UPDATE ledger_records
-     SET amount = ?, category = ?, type = ?, note = ?, reimbursable = ?, date = ?, timestamp = ?, updated_at = ?
+     SET amount = ?, category = ?, type = ?, note = ?, reimbursable = ?, date = ?, timestamp = ?,
+         updated_at = MAX(?, updated_at + 1)
      WHERE id = ?`,
     [
       patch.amount,
@@ -461,6 +464,17 @@ export async function setReimbursed(id: number, reimbursed: boolean): Promise<vo
     Date.now(),
     id,
   ]);
+}
+
+// 周期记账幂等守卫：同一账本里已存在该 uuid（含墓碑）时，不再插入同一到期日的流水。
+// 覆盖场景：另一台设备 last_generated 尚未同步、或用户已编辑/删除过该流水。
+export async function hasRecordWithUuid(uuid: string): Promise<boolean> {
+  const database = await getDB();
+  const row = await database.getFirstAsync<{ id: number }>(
+    'SELECT id FROM ledger_records WHERE uuid = ? AND ledger_id = ? LIMIT 1',
+    [uuid, activeLedgerId],
+  );
+  return !!row;
 }
 
 // 查询记录（统一行 → 实体转换）
@@ -725,7 +739,8 @@ export async function updateRecurringRule(rule: RecurringRule): Promise<void> {
   await database.runAsync(
     `UPDATE recurring_rules SET
        name = ?, amount = ?, type = ?, category = ?, frequency = ?,
-       day_of_week = ?, day_of_month = ?, month_of_year = ?, note = ?, enabled = ?, last_generated = ?, updated_at = ?
+       day_of_week = ?, day_of_month = ?, month_of_year = ?, note = ?, enabled = ?, last_generated = ?,
+       updated_at = MAX(?, updated_at + 1)
      WHERE id = ?`,
     [
       rule.name,
@@ -747,10 +762,10 @@ export async function updateRecurringRule(rule: RecurringRule): Promise<void> {
 
 export async function deleteRecurringRule(id: number): Promise<void> {
   const database = await getDB();
-  await database.runAsync('UPDATE recurring_rules SET deleted = 1, updated_at = ? WHERE id = ?', [
-    Date.now(),
-    id,
-  ]);
+  await database.runAsync(
+    'UPDATE recurring_rules SET deleted = 1, updated_at = MAX(?, updated_at + 1) WHERE id = ?',
+    [Date.now(), id],
+  );
 }
 
 export async function setRecurringLastGenerated(id: number, date: string): Promise<void> {

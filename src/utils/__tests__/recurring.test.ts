@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   setRecurringLastGenerated: vi.fn(),
   getSetting: vi.fn(),
   claimUnownedRecurringRules: vi.fn(),
+  hasRecordWithUuid: vi.fn(),
 }));
 
 // recurring.ts 顶层会 import 数据库层（依赖 expo-sqlite 原生模块），
@@ -18,6 +19,7 @@ vi.mock('../../database/ledgerDB', () => ({
   setRecurringLastGenerated: mocks.setRecurringLastGenerated,
   getSetting: mocks.getSetting,
   claimUnownedRecurringRules: mocks.claimUnownedRecurringRules,
+  hasRecordWithUuid: mocks.hasRecordWithUuid,
 }));
 
 const rule = (patch: Partial<RecurringRule>): RecurringRule =>
@@ -90,6 +92,7 @@ describe('runRecurringCheck 规则归属创建者', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 11, 6, 10, 0, 0));
     mocks.claimUnownedRecurringRules.mockResolvedValue(0);
+    mocks.hasRecordWithUuid.mockResolvedValue(false);
     mocks.setRecurringLastGenerated.mockResolvedValue(undefined);
     mocks.addRecord.mockResolvedValue({});
   });
@@ -141,5 +144,18 @@ describe('runRecurringCheck 规则归属创建者', () => {
 
     expect(generated).toBe(0);
     expect(mocks.addRecord).not.toHaveBeenCalled();
+  });
+
+  it('同一到期日的流水已存在时不再重复生成（保护用户编辑）', async () => {
+    mocks.getSetting.mockResolvedValue('42');
+    mocks.hasRecordWithUuid.mockResolvedValue(true);
+    mocks.getRecurringRules.mockResolvedValue([fullRule({ id: 1, uuid: 'mine-0001', userId: 42 })]);
+
+    const generated = await runRecurringCheck();
+
+    expect(generated).toBe(0);
+    expect(mocks.hasRecordWithUuid).toHaveBeenCalledWith('mine-0001@2026-12-06');
+    expect(mocks.addRecord).not.toHaveBeenCalled();
+    expect(mocks.setRecurringLastGenerated).toHaveBeenCalledWith(1, '2026-12-06');
   });
 });

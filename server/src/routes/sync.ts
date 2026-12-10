@@ -210,14 +210,10 @@ router.post('/push', (req, res) => {
       return;
     }
     const authorId = kind === 'records' ? resolveRecordAuthor(p.data.uuid, ledgerId, userId) : userId;
-    // 老客户端代生成周期流水被纠正作者时，把版本号推进到服务端当前时间：
-    // 生成方设备（旧版本）下次按 updated_at 做 LWW 时才会接受这条纠正；
-    // 否则它本地那份同 uuid 的行因为 updated_at 相等会一直保留错误记账人。
-    const correctedAuthor = kind === 'records' && authorId !== userId;
-    const data = {
-      ...p.data,
-      updatedAt: correctedAuthor ? serverNow : Math.min(p.data.updatedAt, serverNow),
-    };
+    // v0.12.5：作者兜底纠正只影响插入时的作者，不再抬高 updated_at。
+    // 抬高会把服务端版本推到设备时钟前面，用户随后编辑那条流水会被判旧并回滚；
+    // 历史错位行由启动时的一次性纠正处理（那次才需要推进版本让客户端感知）。
+    const data = { ...p.data, updatedAt: Math.min(p.data.updatedAt, serverNow) };
     // 每条尝试入库的变更分配序号；LWW 拒绝（changes=0）时序号留空号，不影响正确性。
     const syncSeq = nextSyncSeq();
     const info =
