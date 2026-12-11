@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { SETTING_KEYS } from '../../constants';
 import type { LedgerInfo } from '../serverTypes';
 import { runSync, selectActiveLedger } from '../syncEngine';
@@ -65,6 +65,12 @@ describe('runSync ledger scope', () => {
   let insertedLedgerIds: number[];
   let pullStarted: () => void;
   let started: Promise<void>;
+  let dbMock: {
+    getAllAsync: Mock;
+    getFirstAsync: Mock;
+    runAsync: Mock;
+    withTransactionAsync: Mock;
+  };
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -106,6 +112,7 @@ describe('runSync ledger scope', () => {
       }),
       withTransactionAsync: vi.fn(async (cb: () => Promise<void>) => cb()),
     };
+    dbMock = db;
     mocks.getDB.mockResolvedValue(db);
   });
 
@@ -336,5 +343,77 @@ describe('runSync ledger scope', () => {
     expect(insertedLedgerIds).toHaveLength(450);
     expect(new Set(insertedLedgerIds)).toEqual(new Set([1]));
     expect(settings.get('sync.last_pull_seq.1')).toBe('450');
+  });
+
+  it('本机编辑过的周期流水拒绝被规则原值覆盖，并把版本顶回服务端', async () => {
+    const rule = {
+      uuid: 'rule-edit-0001',
+      amount: 100,
+      category: 'housing',
+      type: 'expense',
+      note: '',
+      name: '房租',
+    };
+    dbMock.getAllAsync.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM recurring_rules') && sql.includes('WHERE ledger_id')) return [rule];
+      return [];
+    });
+    dbMock.getFirstAsync.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM ledger_records')) {
+        return {
+          id: 7,
+          updated_at: 100,
+          amount: 5,
+          category: 'food',
+          type: 'expense',
+          note: '我改过',
+          date: '2026-12-06',
+          reimbursable: 0,
+          deleted: 0,
+          manual_edit: 1,
+        };
+      }
+      return null;
+    });
+    mocks.apiSyncPull.mockResolvedValue({
+      serverTime: 5000,
+      serverSeq: 9,
+      changes: {
+        records: [
+          {
+            uuid: 'rule-edit-0001@2026-12-06',
+            userId: 99,
+            amount: 100,
+            category: 'housing',
+            type: 'expense',
+            note: '房租',
+            date: '2026-12-06',
+            timestamp: 1000,
+            reimbursable: 0,
+            reimbursed: 0,
+            updatedAt: 4000,
+            deleted: 0,
+          },
+        ],
+        recurring: [],
+        customCategories: [],
+      },
+    });
+
+    const result = await runSync();
+
+    expect(result.ok).toBe(true);
+    expect(result.pulled).toBe(1);
+    // 不允许把规则原值写进本地
+    const inserted = dbMock.runAsync.mock.calls.filter(([sql]) =>
+      String(sql).includes('INSERT INTO ledger_records'),
+    );
+    expect(inserted).toHaveLength(0);
+    // 本地版本顶到服务端之上，下一轮推送会把用户的版本发回去
+    const bumped = dbMock.runAsync.mock.calls.find(([sql]) =>
+      String(sql).includes('SET updated_at = MAX(?, updated_at + 1) WHERE id = ?'),
+    );
+    expect(bumped).toBeTruthy();
+    expect(bumped?.[1]).toEqual([4000, 7]);
   });
 });

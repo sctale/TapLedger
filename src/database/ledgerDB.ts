@@ -187,7 +187,9 @@ export async function initDatabase(): Promise<void> {
       reimbursable INTEGER NOT NULL DEFAULT 0,
       reimbursed INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL DEFAULT 0,
-      deleted INTEGER NOT NULL DEFAULT 0
+      deleted INTEGER NOT NULL DEFAULT 0,
+      -- v0.12.6：用户在本机手动编辑/删除过这条流水（周期自动生成的原值不再覆盖它）
+      manual_edit INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
@@ -272,6 +274,12 @@ export async function initDatabase(): Promise<void> {
     'ledger_records',
     'deleted',
     `ALTER TABLE ledger_records ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`,
+  );
+  await ensureColumn(
+    database,
+    'ledger_records',
+    'manual_edit',
+    `ALTER TABLE ledger_records ADD COLUMN manual_edit INTEGER NOT NULL DEFAULT 0`,
   );
   await ensureColumn(
     database,
@@ -416,7 +424,7 @@ export async function deleteRecord(id: number): Promise<void> {
   // v0.12.5：版本号只增不减。服务端历史纠正可能把 updated_at 抬到设备时钟之后，
   // 若这里直接写 Date.now() 会反而变小 → 推送被判旧、随后被拉取覆盖（删除“复活”）。
   await database.runAsync(
-    'UPDATE ledger_records SET deleted = 1, updated_at = MAX(?, updated_at + 1) WHERE id = ?',
+    'UPDATE ledger_records SET deleted = 1, updated_at = MAX(?, updated_at + 1), manual_edit = 1 WHERE id = ?',
     [Date.now(), id],
   );
 }
@@ -440,7 +448,7 @@ export async function updateRecord(
   await database.runAsync(
     `UPDATE ledger_records
      SET amount = ?, category = ?, type = ?, note = ?, reimbursable = ?, date = ?, timestamp = ?,
-         updated_at = MAX(?, updated_at + 1)
+         updated_at = MAX(?, updated_at + 1), manual_edit = 1
      WHERE id = ?`,
     [
       patch.amount,
@@ -911,7 +919,7 @@ export async function getReimbursableRecords(userId = 0): Promise<LedgerRecord[]
 export async function markAllReimbursed(userId = 0): Promise<void> {
   const database = await getDB();
   await database.runAsync(
-    `UPDATE ledger_records SET reimbursed = 1, updated_at = ? WHERE deleted = 0 AND ledger_id = ? AND type = 'expense' AND reimbursable = 1 AND reimbursed = 0${
+    `UPDATE ledger_records SET reimbursed = 1, updated_at = MAX(?, updated_at + 1), manual_edit = 1 WHERE deleted = 0 AND ledger_id = ? AND type = 'expense' AND reimbursable = 1 AND reimbursed = 0${
       userId > 0 ? ' AND user_id = ?' : ''
     }`,
     userId > 0 ? [Date.now(), activeLedgerId, userId] : [Date.now(), activeLedgerId],

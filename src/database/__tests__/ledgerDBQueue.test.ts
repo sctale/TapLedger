@@ -93,9 +93,11 @@ describe('数据库语句串行队列', () => {
     });
     const updateSql = vi.mocked(fake.raw.runAsync).mock.calls.at(-1)?.[0] as string;
     expect(updateSql).toContain('MAX(?, updated_at + 1)');
+    expect(updateSql).toContain('manual_edit = 1');
 
     await deleteRecord(2);
     const deleteSql = vi.mocked(fake.raw.runAsync).mock.calls.at(-1)?.[0] as string;
     expect(deleteSql).toContain('MAX(?, updated_at + 1)');
+    expect(deleteSql).toContain('manual_edit = 1');
   });
 });

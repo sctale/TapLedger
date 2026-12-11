@@ -183,16 +183,73 @@ type PullApplyItem =
   | { kind: 'recurring'; row: SyncRecurringDTO }
   | { kind: 'customCategory'; row: SyncCustomCategoryDTO };
 
+interface RulePayload {
+  uuid: string;
+  amount: number;
+  category: string;
+  type: string;
+  note: string;
+  name: string;
+}
+
+interface LocalRecordSnapshot {
+  id: number;
+  updated_at: number;
+  amount: number;
+  category: string;
+  type: string;
+  note: string;
+  date: string;
+  reimbursable: number;
+  reimbursed: number;
+  deleted: number;
+  manual_edit: number;
+}
+
+const RULE_RECORD_UUID = /^(.+)@(\d{4}-\d{2}-\d{2})$/;
+
+// 服务端推来的这条流水是否就是「规则原值」（周期自动生成的那份内容）
+function isRuleGeneratedPayload(r: SyncRecordDTO, rules: Map<string, RulePayload>): boolean {
+  const m = RULE_RECORD_UUID.exec(r.uuid);
+  if (!m) return false;
+  const rule = rules.get(m[1]);
+  if (!rule) return false;
+  return (
+    r.amount === rule.amount &&
+    r.category === rule.category &&
+    r.type === rule.type &&
+    r.note === (rule.note || rule.name) &&
+    r.date === m[2] &&
+    r.reimbursable === 0 &&
+    r.deleted === 0
+  );
+}
+
+function localRecordDiffers(local: LocalRecordSnapshot, r: SyncRecordDTO): boolean {
+  return (
+    local.amount !== r.amount ||
+    local.category !== r.category ||
+    local.type !== r.type ||
+    local.note !== r.note ||
+    local.date !== r.date ||
+    local.reimbursable !== r.reimbursable ||
+    local.reimbursed !== r.reimbursed ||
+    local.deleted !== r.deleted
+  );
+}
+
 async function applyRecordRow(
   db: AppDB,
   r: SyncRecordDTO,
   ledgerId: number,
   localIsFuture: (ts: number) => boolean,
+  rules: Map<string, RulePayload>,
 ): Promise<number> {
   // 查找一律带 ledger_id：uuid 在本地没有唯一约束、也不分账本，
   // 少了这个条件，家庭账本的 pull 会改写个人账本里的同 uuid 行（与服务端同源的问题）
-  const local = await db.getFirstAsync<{ id: number; updated_at: number }>(
-    'SELECT id, updated_at FROM ledger_records WHERE uuid = ? AND ledger_id = ?',
+  const local = await db.getFirstAsync<LocalRecordSnapshot>(
+    `SELECT id, updated_at, amount, category, type, note, date, reimbursable, reimbursed, deleted, manual_edit
+     FROM ledger_records WHERE uuid = ? AND ledger_id = ?`,
     [r.uuid, ledgerId],
   );
   if (!local) {
@@ -218,6 +275,15 @@ async function applyRecordRow(
     return 1;
   }
   if (r.updatedAt > local.updated_at || localIsFuture(local.updated_at)) {
+    // v0.12.6：本机手动编辑/删除过的周期流水，拒绝被「规则原值」覆盖（无论它来自哪台设备）。
+    // 把本地版本顶到服务端之上，下一轮推送会同步回服务器，最终全家一致。
+    if (local.manual_edit === 1 && isRuleGeneratedPayload(r, rules) && localRecordDiffers(local, r)) {
+      await db.runAsync('UPDATE ledger_records SET updated_at = MAX(?, updated_at + 1) WHERE id = ?', [
+        r.updatedAt,
+        local.id,
+      ]);
+      return 1;
+    }
     await db.runAsync(
       `UPDATE ledger_records SET amount = ?, category = ?, type = ?, note = ?, date = ?, timestamp = ?,
        reimbursable = ?, reimbursed = ?, user_id = ?, updated_at = ?, deleted = ?
@@ -357,11 +423,12 @@ async function applyPullItem(
   ledgerId: number,
   serverTime: number,
   localIsFuture: (ts: number) => boolean,
+  rules: Map<string, RulePayload>,
 ): Promise<number> {
   try {
     switch (item.kind) {
       case 'record':
-        return await applyRecordRow(db, item.row, ledgerId, localIsFuture);
+        return await applyRecordRow(db, item.row, ledgerId, localIsFuture, rules);
       case 'recurring':
         return await applyRecurringRow(db, item.row, ledgerId, localIsFuture);
       case 'customCategory':
@@ -381,6 +448,13 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number, ledger
   // 家人的后续编辑被长期忽略；而服务端 push 时其实已把该行钳到服务端时间。
   // 故只要本地时间超前，就接受服务端版本（服务端时间是权威），再由 runSync 统一回落本地时间。
   const localIsFuture = (localTs: number): boolean => localTs > serverTime;
+  // 周期规则原值映射：用于识别「服务端推来的这条流水只是规则自动生成的内容」。
+  // 包含墓碑规则（规则删了，老设备仍可能按它生成）。
+  const ruleRows = await db.getAllAsync<RulePayload>(
+    'SELECT uuid, amount, category, type, note, name FROM recurring_rules WHERE ledger_id = ?',
+    [ledgerId],
+  );
+  const rules = new Map(ruleRows.map((rule) => [rule.uuid, rule]));
   const items: PullApplyItem[] = [
     ...changes.records.map((row) => ({ kind: 'record' as const, row })),
     ...changes.recurring.map((row) => ({ kind: 'recurring' as const, row })),
@@ -392,7 +466,7 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number, ledger
     const batch = items.slice(offset, offset + PULL_APPLY_BATCH_SIZE);
     await db.withTransactionAsync(async () => {
       for (const item of batch) {
-        applied += await applyPullItem(db, item, ledgerId, serverTime, localIsFuture);
+        applied += await applyPullItem(db, item, ledgerId, serverTime, localIsFuture, rules);
       }
     });
     if (offset + PULL_APPLY_BATCH_SIZE < items.length) {
