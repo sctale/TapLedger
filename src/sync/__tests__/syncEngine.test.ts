@@ -367,6 +367,7 @@ describe('runSync ledger scope', () => {
       reimbursed: 0,
       updatedAt: 100,
       deleted: 0,
+      manualEdit: 1,
     };
     dbMock.getAllAsync.mockImplementation(async (sql: string) => {
       if (sql.includes('FROM recurring_rules') && sql.includes('WHERE ledger_id')) return [rule];
@@ -423,6 +424,10 @@ describe('runSync ledger scope', () => {
     expect(result.pulled).toBe(1);
     // 发现规则原值覆盖后，同一轮同步里会立刻再推一次用户版本
     expect(mocks.apiSyncPush).toHaveBeenCalledTimes(2);
+    const pushedChanges = mocks.apiSyncPush.mock.calls[0][2] as {
+      records: { manualEdit?: number }[];
+    };
+    expect(pushedChanges.records[0].manualEdit).toBe(1);
     expect(result.pushed).toBe(2);
     // 不允许把规则原值写进本地
     const inserted = dbMock.runAsync.mock.calls.filter(([sql]) =>

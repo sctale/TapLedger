@@ -161,5 +161,43 @@ if ($rentRec[0].userId -ne $dad.user.id) {
 }
 Write-Host "recurring author=$($rentRec[0].userId) (expect $($dad.user.id))"
 
+Step '14. occurrence guard: template cannot overwrite an edited instance'
+$nowEdit = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$editPush = @{
+    ledgerId = $fid
+    records  = @(@{ uuid = 'rule-rent-0001@2026-12-01'; amount = 2800; category = 'housing'; type = 'expense'; note = 'dad edited'; date = '2026-12-01'; timestamp = $nowEdit; reimbursable = 0; reimbursed = 0; updatedAt = $nowEdit; deleted = 0; manualEdit = 1 })
+} | ConvertTo-Json -Depth 5
+$editRes = PostJ "$BASE/api/sync/push" $hdrDad $editPush
+if ($editRes.applied -ne 1) { throw 'edit push failed' }
+
+$nowTemplate = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$templatePush = @{
+    ledgerId = $fid
+    records  = @(@{ uuid = 'rule-rent-0001@2026-12-01'; amount = 3000; category = 'housing'; type = 'expense'; note = 'Rent'; date = '2026-12-01'; timestamp = $nowTemplate; reimbursable = 0; reimbursed = 0; updatedAt = $nowTemplate; deleted = 0 })
+} | ConvertTo-Json -Depth 5
+$guardRes = PostJ "$BASE/api/sync/push" $hdrMom $templatePush
+Write-Host "guarded=$($guardRes.guarded) applied=$($guardRes.applied) rejected=$($guardRes.rejected)"
+if ($guardRes.guarded -lt 1) { throw 'template overwrite was not guarded' }
+
+$afterGuard = PostJ "$BASE/api/sync/pull" $hdrDad "{`"sinceSeq`":0,`"ledgerId`":$fid}"
+$occurrence = @($afterGuard.changes.records | Where-Object { $_.uuid -eq 'rule-rent-0001@2026-12-01' })
+if ($occurrence.Count -ne 1) { throw 'occurrence missing after guard' }
+if ($occurrence[0].amount -ne 2800 -or $occurrence[0].note -ne 'dad edited') {
+    throw "template overwrote edited occurrence: amount=$($occurrence[0].amount) note=$($occurrence[0].note)"
+}
+Write-Host "occurrence preserved: amount=$($occurrence[0].amount) note=$($occurrence[0].note)"
+
+$nowRealEdit = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$realEdit = @{
+    ledgerId = $fid
+    records  = @(@{ uuid = 'rule-rent-0001@2026-12-01'; amount = 3100; category = 'housing'; type = 'expense'; note = 'mom edited'; date = '2026-12-01'; timestamp = $nowRealEdit; reimbursable = 0; reimbursed = 0; updatedAt = $nowRealEdit; deleted = 0; manualEdit = 1 })
+} | ConvertTo-Json -Depth 5
+$realRes = PostJ "$BASE/api/sync/push" $hdrMom $realEdit
+if ($realRes.applied -ne 1) { throw 'real edit was not applied' }
+$afterReal = PostJ "$BASE/api/sync/pull" $hdrDad "{`"sinceSeq`":0,`"ledgerId`":$fid}"
+$occurrence2 = @($afterReal.changes.records | Where-Object { $_.uuid -eq 'rule-rent-0001@2026-12-01' })
+if ($occurrence2[0].amount -ne 3100 -or $occurrence2[0].note -ne 'mom edited') { throw 'real edit did not persist' }
+Write-Host "real edit applied: amount=$($occurrence2[0].amount) note=$($occurrence2[0].note)"
+
 Write-Host ""
 Write-Host 'PASS: dual-ledger + account system self-test OK' -ForegroundColor Green

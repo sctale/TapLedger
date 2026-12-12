@@ -136,7 +136,7 @@ async function collectPushChanges(
 
   const records = await db.getAllAsync<SyncRecordDTO & { user_id: number }>(
     `SELECT uuid, user_id as userId, amount, category, type, note, date, timestamp,
-            reimbursable, reimbursed, updated_at as updatedAt, deleted
+            reimbursable, reimbursed, updated_at as updatedAt, deleted, manual_edit as manualEdit
      FROM ledger_records WHERE updated_at > ? AND uuid != '' AND ledger_id = ? ORDER BY updated_at ASC`,
     [sinceTs, ledgerId],
   );

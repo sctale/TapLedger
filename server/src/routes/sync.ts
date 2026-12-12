@@ -24,6 +24,8 @@ const recordSchema = z.object({
   reimbursed: z.number().int().min(0).max(1).default(0),
   updatedAt: z.number().int().nonnegative(),
   deleted: z.number().int().min(0).max(1).default(0),
+  // v0.5.12：新客户端标记“用户手动编辑/删除/核销过”，用于放行与模板同值的真实编辑
+  manualEdit: z.number().int().min(0).max(1).optional(),
 });
 
 const recurringSchema = z.object({
@@ -62,16 +64,50 @@ const pullSchema = z.object({
 });
 
 // 周期流水 uuid 约定：`规则 uuid@YYYY-MM-DD`（客户端 runRecurringCheck 生成）。
-// 用于把这类流水的记账人强制归到规则创建者，兜住还在跑老版本、会代生成流水的设备。
-const RULE_RECORD_UUID = /^(.+)@\d{4}-\d{2}-\d{2}$/;
-const findRuleAuthor = db.prepare(
-  'SELECT user_id as ownerId FROM recurring WHERE uuid = ? AND family_id = ?',
+// 用于把这类流水的记账人强制归到规则创建者，兜住还在跑老版本、会代生成流水的设备；
+// v0.5.12 起还用它识别「规则原值」，阻止模板覆盖已存在的发生实例。
+const RULE_RECORD_UUID = /^(.+)@(\d{4}-\d{2}-\d{2})$/;
+
+interface RuleTemplateRow {
+  ownerId: number;
+  amount: number;
+  category: string;
+  type: string;
+  note: string;
+  name: string;
+}
+
+const findRuleTemplate = db.prepare(
+  'SELECT user_id as ownerId, amount, category, type, note, name FROM recurring WHERE uuid = ? AND family_id = ?',
 );
-function resolveRecordAuthor(uuid: string, ledgerId: number, fallback: number): number {
-  const m = RULE_RECORD_UUID.exec(uuid);
-  if (!m) return fallback;
-  const rule = findRuleAuthor.get(m[1], ledgerId) as { ownerId: number } | undefined;
-  return rule && rule.ownerId > 0 ? rule.ownerId : fallback;
+const findRecordFamilyAndVersion = db.prepare(
+  'SELECT family_id as familyId, updated_at as updatedAt FROM records WHERE uuid = ?',
+);
+const touchRecordVersion = db.prepare('UPDATE records SET updated_at = ?, sync_seq = ? WHERE uuid = ?');
+
+// 判断一条推送是否就是「规则原值」：金额/分类/类型/备注/日期全部与规则自动生成内容一致。
+function isTemplatePayload(
+  data: {
+    amount: number;
+    category: string;
+    type: string;
+    note: string;
+    date: string;
+    reimbursable: number;
+    deleted: number;
+  },
+  rule: RuleTemplateRow,
+  dueDate: string,
+): boolean {
+  return (
+    data.amount === rule.amount &&
+    data.category === rule.category &&
+    data.type === rule.type &&
+    data.note === (rule.note || rule.name) &&
+    data.date === dueDate &&
+    data.reimbursable === 0 &&
+    data.deleted === 0
+  );
 }
 
 // ===== 通用 LWW upsert（仅当传入 updated_at 更新时覆盖）=====
@@ -196,6 +232,7 @@ router.post('/push', (req, res) => {
 
   let applied = 0;
   let skipped = 0; // 版本不比服务端新 / uuid 属于别的账本：正常幂等丢弃
+  let guarded = 0; // v0.5.12：已存在的周期流水拒绝被「规则原值」回写
   const invalidIds: string[] = []; // 字段不合法：必须让用户知道，否则本地有、服务端永远没有
   const invalidCounts: Record<string, number> = {};
 
@@ -209,11 +246,58 @@ router.post('/push', (req, res) => {
       invalidCounts[kind] = (invalidCounts[kind] ?? 0) + 1;
       return;
     }
-    const authorId = kind === 'records' ? resolveRecordAuthor(p.data.uuid, ledgerId, userId) : userId;
-    // v0.12.5：作者兜底纠正只影响插入时的作者，不再抬高 updated_at。
-    // 抬高会把服务端版本推到设备时钟前面，用户随后编辑那条流水会被判旧并回滚；
-    // 历史错位行由启动时的一次性纠正处理（那次才需要推进版本让客户端感知）。
-    const data = { ...p.data, updatedAt: Math.min(p.data.updatedAt, serverNow) };
+    // 作者兜底纠正只影响插入作者；updated_at 不因此抬高（v0.12.5 教训）。
+    const data = {
+      ...p.data,
+      updatedAt: Math.min(p.data.updatedAt, serverNow),
+    } as typeof p.data & { manualEdit?: number };
+    let authorId = userId;
+    let recordRule: RuleTemplateRow | undefined;
+    let recordDueDate = '';
+    if (kind === 'records') {
+      const m = RULE_RECORD_UUID.exec((data as { uuid: string }).uuid);
+      if (m) {
+        recordRule = findRuleTemplate.get(m[1], ledgerId) as RuleTemplateRow | undefined;
+        recordDueDate = m[2];
+      }
+      if (recordRule && recordRule.ownerId > 0) authorId = recordRule.ownerId;
+    }
+    const manualEdit = kind === 'records' && (data as { manualEdit?: number }).manualEdit === 1;
+
+    // v0.5.12：发生实例隔离——已存在的周期流水不接受「规则原值」回写，无论推它的设备多新。
+    // 真实编辑（manualEdit=1 或内容与模板不同）和删除仍按 LWW 正常应用。
+    if (kind === 'records' && recordRule && !manualEdit) {
+      const existing = findRecordFamilyAndVersion.get((data as { uuid: string }).uuid) as
+        { familyId: number; updatedAt: number } | undefined;
+      if (
+        existing &&
+        existing.familyId === ledgerId &&
+        isTemplatePayload(
+          data as {
+            amount: number;
+            category: string;
+            type: string;
+            note: string;
+            date: string;
+            reimbursable: number;
+            deleted: number;
+          },
+          recordRule,
+          recordDueDate,
+        )
+      ) {
+        // 模板版本更高时只把已有行版本顶到服务端当前时间（内容不动），
+        // 让持有模板的旧设备下次拉取时接受用户编辑，而不是继续保留自己的模板。
+        if (data.updatedAt > existing.updatedAt) {
+          touchRecordVersion.run(serverNow, nextSyncSeq(), (data as { uuid: string }).uuid);
+        }
+        guarded++;
+        return;
+      }
+    }
+
+    // manualEdit 只是放行信号，不写入记录表
+    delete (data as { manualEdit?: number }).manualEdit;
     // 每条尝试入库的变更分配序号；LWW 拒绝（changes=0）时序号留空号，不影响正确性。
     const syncSeq = nextSyncSeq();
     const info =
@@ -244,9 +328,10 @@ router.post('/push', (req, res) => {
     serverTime: serverNow,
     applied,
     // rejected 保留原语义（= 未生效条数），老客户端只看这个字段也不会出错
-    rejected: skipped + invalid,
+    rejected: skipped + invalid + guarded,
     skipped,
     invalid,
+    guarded: guarded > 0 ? guarded : undefined,
     invalidIds: invalidIds.length > 0 ? invalidIds : undefined,
     errors: errors.length > 0 ? errors : undefined,
   });

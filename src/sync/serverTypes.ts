@@ -13,6 +13,7 @@ export interface SyncRecordDTO {
   updatedAt: number;
   deleted: number;
   syncSeq?: number; // v0.5.10 服务端序号模式下返回
+  manualEdit?: number; // v0.5.12：本机手动编辑/删除/核销过（push 时带上，服务端用于放行）
 }
 
 export interface SyncRecurringDTO {
@@ -100,6 +101,7 @@ export interface PushResult {
   applied: number;
   rejected: number; // = skipped + invalid，兼容只看这个字段的老客户端
   skipped?: number; // 版本不比服务端新 / uuid 属于别的账本：幂等丢弃，不用打扰用户
+  guarded?: number; // v0.5.12：已存在的周期流水拒绝被规则原值回写
   invalid?: number; // 字段超出服务端限制：本地已写入但传不上去，必须如实提示
   invalidIds?: string[]; // 非法条目样本（最多 20 个 uuid）
   errors?: string[];
