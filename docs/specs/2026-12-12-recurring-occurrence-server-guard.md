@@ -210,3 +210,14 @@ if (kind === 'records' && 存在同 uuid 的服务端行) {
 - 发生实例表 + ON CONFLICT DO NOTHING — https://github.com/iam-iftekhar/personal-diary-and-money-manager/blob/master/app/services/recurrence.py
 - PouchDB Conflicts — https://pouchdb.com/guides/conflicts.html
 - Offline-First Data & Sync（LWW 时钟不可信）— https://progressivewebapps.com/architecture/offline-first/
+
+## 11. 实施与验证记录
+
+- [x] server 0.5.12：发生实例守卫 + 模板版本顶高 + `manualEdit` 放行；自测步骤 14 通过
+      （模板推 `guarded=1`，编辑金额 2800 保留；真实编辑 3100 生效）
+- [x] app 0.12.8：push 携带 `manualEdit`；60 项单测通过
+- [x] GitHub Release v0.12.8：资产 `TapLedger-v0.12.8.apk`，sha256 `57fe6481…f58728b`，与本地一致
+- [x] server 0.5.12 镜像已推 GHCR（`0.5.12` + `latest`，linux/amd64 + linux/arm64，
+      digest `sha256:08cac58e…fc89083`）
+- [x] SCTale 工坊线上已切到 0.12.8（当前国内节点仅保留 gh-proxy.com）
+- [ ] 用户 NAS 从 0.5.10 升级到 0.5.12 后真机复测（创建者编辑 → 成员同步看到新值）
