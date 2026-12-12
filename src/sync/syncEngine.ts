@@ -129,34 +129,35 @@ function watermarkKey(base: string, ledgerId: number): string {
 // ===== push：收集本地 updated_at > 水位 的变更 =====
 
 async function collectPushChanges(
-  sinceTs: number,
   ledgerId: number,
 ): Promise<{ changes: Partial<SyncChanges>; maxLocalTs: number }> {
   const db = await getDB();
 
+  // v0.12.9：按本地 dirty 标记推送，不再依赖 updated_at 水位。
+  // 0.12.7 的保护回推会把水位推到服务器时间，手机时钟稍慢时新记账永远落在水位下、推不上去。
   const records = await db.getAllAsync<SyncRecordDTO & { user_id: number }>(
     `SELECT uuid, user_id as userId, amount, category, type, note, date, timestamp,
             reimbursable, reimbursed, updated_at as updatedAt, deleted, manual_edit as manualEdit
-     FROM ledger_records WHERE updated_at > ? AND uuid != '' AND ledger_id = ? ORDER BY updated_at ASC`,
-    [sinceTs, ledgerId],
+     FROM ledger_records WHERE local_dirty = 1 AND uuid != '' AND ledger_id = ? ORDER BY updated_at ASC`,
+    [ledgerId],
   );
 
   const recurring = await db.getAllAsync<SyncRecurringDTO & { user_id: number }>(
     `SELECT uuid, user_id as userId, name, amount, type, category,
             frequency, day_of_week as dayOfWeek, day_of_month as dayOfMonth, month_of_year as monthOfYear,
             note, enabled, last_generated as lastGenerated, updated_at as updatedAt, deleted
-     FROM recurring_rules WHERE updated_at > ? AND uuid != '' AND ledger_id = ? ORDER BY updated_at ASC`,
-    [sinceTs, ledgerId],
+     FROM recurring_rules WHERE local_dirty = 1 AND uuid != '' AND ledger_id = ? ORDER BY updated_at ASC`,
+    [ledgerId],
   );
 
   const customCategories = await db.getAllAsync<SyncCustomCategoryDTO>(
     `SELECT uuid, key, label, emoji, color, type, updated_at as updatedAt, deleted
-     FROM custom_categories WHERE updated_at > ? AND uuid != '' AND ledger_id = ? ORDER BY updated_at ASC`,
-    [sinceTs, ledgerId],
+     FROM custom_categories WHERE local_dirty = 1 AND uuid != '' AND ledger_id = ? ORDER BY updated_at ASC`,
+    [ledgerId],
   );
 
-  // 水位推进：本次推送行中的最大 updated_at
-  let maxLocalTs = sinceTs;
+  // 水位推进：本次推送行中的最大 updated_at（保留给时钟善后逻辑使用）
+  let maxLocalTs = 0;
   const rows = [...records, ...recurring, ...customCategories];
   for (const r of rows) {
     if (r.updatedAt > maxLocalTs) maxLocalTs = r.updatedAt;
@@ -255,8 +256,8 @@ async function applyRecordRow(
   );
   if (!local) {
     await db.runAsync(
-      `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, reimbursed, uuid, user_id, updated_at, deleted, ledger_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, reimbursed, uuid, user_id, updated_at, deleted, local_dirty, ledger_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       [
         r.amount,
         r.category,
@@ -279,16 +280,16 @@ async function applyRecordRow(
     // v0.12.6：本机手动编辑/删除过的周期流水，拒绝被「规则原值」覆盖（无论它来自哪台设备）。
     // 把本地版本顶到服务端之上，下一轮推送会同步回服务器，最终全家一致。
     if (local.manual_edit === 1 && isRuleGeneratedPayload(r, rules) && localRecordDiffers(local, r)) {
-      await db.runAsync('UPDATE ledger_records SET updated_at = MAX(?, updated_at + 1) WHERE id = ?', [
-        r.updatedAt,
-        local.id,
-      ]);
+      await db.runAsync(
+        'UPDATE ledger_records SET updated_at = MAX(?, updated_at + 1), local_dirty = 1 WHERE id = ?',
+        [r.updatedAt, local.id],
+      );
       onProtected?.();
       return 1;
     }
     await db.runAsync(
       `UPDATE ledger_records SET amount = ?, category = ?, type = ?, note = ?, date = ?, timestamp = ?,
-       reimbursable = ?, reimbursed = ?, user_id = ?, updated_at = ?, deleted = ?
+       reimbursable = ?, reimbursed = ?, user_id = ?, updated_at = ?, deleted = ?, local_dirty = 0
        WHERE id = ?`,
       [
         r.amount,
@@ -322,8 +323,8 @@ async function applyRecurringRow(
   );
   if (!local) {
     await db.runAsync(
-      `INSERT INTO recurring_rules (name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, created_at, uuid, user_id, updated_at, deleted, ledger_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO recurring_rules (name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, created_at, uuid, user_id, updated_at, deleted, local_dirty, ledger_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       [
         r.name,
         r.amount,
@@ -350,7 +351,7 @@ async function applyRecurringRow(
     await db.runAsync(
       `UPDATE recurring_rules SET name = ?, amount = ?, type = ?, category = ?,
        frequency = ?, day_of_week = ?, day_of_month = ?, month_of_year = ?, note = ?, enabled = ?,
-       last_generated = ?, user_id = ?, updated_at = ?, deleted = ? WHERE id = ?`,
+       last_generated = ?, user_id = ?, updated_at = ?, deleted = ?, local_dirty = 0 WHERE id = ?`,
       [
         r.name,
         r.amount,
@@ -394,11 +395,11 @@ async function applyCategoryRow(
     applied++;
   }
   const res = await db.runAsync(
-    `INSERT INTO custom_categories (key, uuid, ledger_id, label, emoji, color, type, created_at, updated_at, deleted)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO custom_categories (key, uuid, ledger_id, label, emoji, color, type, created_at, updated_at, deleted, local_dirty)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
      ON CONFLICT(key, ledger_id) DO UPDATE SET
        uuid = excluded.uuid, label = excluded.label, emoji = excluded.emoji, color = excluded.color,
-       type = excluded.type, updated_at = excluded.updated_at, deleted = excluded.deleted
+       type = excluded.type, updated_at = excluded.updated_at, deleted = excluded.deleted, local_dirty = 0
      WHERE excluded.updated_at > custom_categories.updated_at
         OR custom_categories.updated_at > ?`,
     [
@@ -518,17 +519,47 @@ export async function runSync(): Promise<SyncResult> {
 
     // --- push ---
     const pushKey = watermarkKey(SETTING_KEYS.SYNC_LAST_PUSH_AT, ledgerId);
+    // v0.12.9：推送成功后清除本地 dirty；清不掉就留到下一轮重试（幂等）。
+    // 只清 updated_at <= 本次推送最大版本的行：push 在途时用户又改了同一行，新版本不能被误清。
+    const clearPushedDirty = async (changes: Partial<SyncChanges>, maxTs: number): Promise<void> => {
+      const db = await getDB();
+      const clearTable = async (table: string, uuids: string[]): Promise<void> => {
+        for (let offset = 0; offset < uuids.length; offset += 400) {
+          const chunk = uuids.slice(offset, offset + 400);
+          if (chunk.length === 0) continue;
+          await db.runAsync(
+            `UPDATE ${table} SET local_dirty = 0 WHERE ledger_id = ? AND updated_at <= ? AND uuid IN (${chunk
+              .map(() => '?')
+              .join(',')})`,
+            [ledgerId, maxTs, ...chunk],
+          );
+        }
+      };
+      await clearTable(
+        'ledger_records',
+        (changes.records ?? []).map((r) => r.uuid),
+      );
+      await clearTable(
+        'recurring_rules',
+        (changes.recurring ?? []).map((r) => r.uuid),
+      );
+      await clearTable(
+        'custom_categories',
+        (changes.customCategories ?? []).map((c) => c.uuid),
+      );
+    };
+
     const pushLocalChanges = async (): Promise<{
       count: number;
       invalid: number;
       invalidIds?: string[];
     }> => {
-      const lastPushStr = await getSetting(pushKey);
-      const lastPushAt = Number(lastPushStr ?? '0') || 0;
-      const { changes, maxLocalTs } = await collectPushChanges(lastPushAt, ledgerId);
+      const { changes, maxLocalTs } = await collectPushChanges(ledgerId);
       const count = Object.values(changes).reduce((s, arr) => s + (arr?.length ?? 0), 0);
       if (count === 0) return { count: 0, invalid: 0 };
       const pushRes = await apiSyncPush(config.baseUrl, config.token, changes, ledgerId);
+      // 推送已到达服务端（含被 LWW/守卫跳过的行）：清 dirty，避免每轮重发。
+      await clearPushedDirty(changes, maxLocalTs);
       // v0.11.8：此前完全不看 push 响应，字段超限被服务端拒收时本地水位照样推进，
       // 那条数据就永远停在「我有、家人没有」且没有任何提示。
       // 水位仍然推进：不推进会让这条每轮同步重发一次、每轮都被拒，同步彻底卡死。

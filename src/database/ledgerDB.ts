@@ -122,9 +122,15 @@ export function getActiveLedgerId(): number {
 export async function adoptUnassignedRowsIntoLedger(ledgerId: number): Promise<void> {
   if (ledgerId <= 0) return;
   const database = await getDB();
-  await database.runAsync('UPDATE ledger_records SET ledger_id = ? WHERE ledger_id = 0', [ledgerId]);
-  await database.runAsync('UPDATE recurring_rules SET ledger_id = ? WHERE ledger_id = 0', [ledgerId]);
-  await database.runAsync('UPDATE custom_categories SET ledger_id = ? WHERE ledger_id = 0', [ledgerId]);
+  await database.runAsync('UPDATE ledger_records SET ledger_id = ?, local_dirty = 1 WHERE ledger_id = 0', [
+    ledgerId,
+  ]);
+  await database.runAsync('UPDATE recurring_rules SET ledger_id = ?, local_dirty = 1 WHERE ledger_id = 0', [
+    ledgerId,
+  ]);
+  await database.runAsync('UPDATE custom_categories SET ledger_id = ?, local_dirty = 1 WHERE ledger_id = 0', [
+    ledgerId,
+  ]);
 }
 
 // ===== 老库主键迁移：custom_categories 主键 key → (key, ledger_id) =====
@@ -153,6 +159,7 @@ async function migrateCustomCategoryPrimaryKey(database: SQLite.SQLiteDatabase):
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL DEFAULT 0,
       deleted INTEGER NOT NULL DEFAULT 0,
+      local_dirty INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (key, ledger_id)
     );
     INSERT INTO custom_categories__pk_new (key, uuid, ledger_id, label, emoji, color, type, created_at, updated_at, deleted)
@@ -188,6 +195,8 @@ export async function initDatabase(): Promise<void> {
       reimbursed INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL DEFAULT 0,
       deleted INTEGER NOT NULL DEFAULT 0,
+      -- v0.12.9：本地未推送标记（新增/编辑/删除/导入/核销后置 1，push 成功后清 0）
+      local_dirty INTEGER NOT NULL DEFAULT 0,
       -- v0.12.6：用户在本机手动编辑/删除过这条流水（周期自动生成的原值不再覆盖它）
       manual_edit INTEGER NOT NULL DEFAULT 0
     );
@@ -213,7 +222,8 @@ export async function initDatabase(): Promise<void> {
       last_generated TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL DEFAULT 0,
-      deleted INTEGER NOT NULL DEFAULT 0
+      deleted INTEGER NOT NULL DEFAULT 0,
+      local_dirty INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS custom_categories (
       key TEXT NOT NULL,
@@ -226,11 +236,15 @@ export async function initDatabase(): Promise<void> {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL DEFAULT 0,
       deleted INTEGER NOT NULL DEFAULT 0,
+      local_dirty INTEGER NOT NULL DEFAULT 0,
       -- 同一台设备上个人账本与家庭账本并存，key 必须是「账本内」唯一；
       -- 单列主键会让两本账本的同名分类互相顶掉（导入同一份备份即触发）
       PRIMARY KEY (key, ledger_id)
     );
   `);
+
+  // v0.12.9：检查本地是否已有 dirty 标记列；没有说明是老库升级，补列后要一次性补推存量
+  const hadLocalDirty = await hasColumn(database, 'ledger_records', 'local_dirty');
 
   // ===== 老库幂等补列（缺失才 ALTER；新库建表时已含）=====
   await ensureColumn(
@@ -339,6 +353,24 @@ export async function initDatabase(): Promise<void> {
   // ===== 老库主键迁移（必须在补列之后、建索引之前：搬数据要列齐，重建会连索引一起丢）=====
   await migrateCustomCategoryPrimaryKey(database);
 
+  // v0.12.9：本地 dirty 标记（推送不再依赖时间水位）
+  for (const table of ['ledger_records', 'recurring_rules', 'custom_categories']) {
+    await ensureColumn(
+      database,
+      table,
+      'local_dirty',
+      `ALTER TABLE ${table} ADD COLUMN local_dirty INTEGER NOT NULL DEFAULT 0`,
+    );
+  }
+  if (!hadLocalDirty) {
+    // 老库升级：存量本地数据先全部标脏，首轮同步补推一次；服务端 LWW/守卫保证幂等
+    await database.execAsync(`
+      UPDATE ledger_records SET local_dirty = 1;
+      UPDATE recurring_rules SET local_dirty = 1;
+      UPDATE custom_categories SET local_dirty = 1;
+    `);
+  }
+
   // ===== 索引（幂等）=====
   await database.execAsync(`
     CREATE INDEX IF NOT EXISTS idx_ledger_date ON ledger_records(date);
@@ -385,8 +417,8 @@ export async function addRecord(
   const updatedAt = opts?.updatedAt ?? timestamp;
   const uuid = opts?.uuid ?? genUuid();
   const result = await database.runAsync(
-    `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, uuid, user_id, updated_at, deleted, ledger_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, uuid, user_id, updated_at, deleted, local_dirty, ledger_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
     [
       amount,
       category,
@@ -424,7 +456,7 @@ export async function deleteRecord(id: number): Promise<void> {
   // v0.12.5：版本号只增不减。服务端历史纠正可能把 updated_at 抬到设备时钟之后，
   // 若这里直接写 Date.now() 会反而变小 → 推送被判旧、随后被拉取覆盖（删除“复活”）。
   await database.runAsync(
-    'UPDATE ledger_records SET deleted = 1, updated_at = MAX(?, updated_at + 1), manual_edit = 1 WHERE id = ?',
+    'UPDATE ledger_records SET deleted = 1, updated_at = MAX(?, updated_at + 1), manual_edit = 1, local_dirty = 1 WHERE id = ?',
     [Date.now(), id],
   );
 }
@@ -448,7 +480,7 @@ export async function updateRecord(
   await database.runAsync(
     `UPDATE ledger_records
      SET amount = ?, category = ?, type = ?, note = ?, reimbursable = ?, date = ?, timestamp = ?,
-         updated_at = MAX(?, updated_at + 1), manual_edit = 1
+         updated_at = MAX(?, updated_at + 1), manual_edit = 1, local_dirty = 1
      WHERE id = ?`,
     [
       patch.amount,
@@ -467,11 +499,10 @@ export async function updateRecord(
 // 更新报销状态
 export async function setReimbursed(id: number, reimbursed: boolean): Promise<void> {
   const database = await getDB();
-  await database.runAsync('UPDATE ledger_records SET reimbursed = ?, updated_at = ? WHERE id = ?', [
-    reimbursed ? 1 : 0,
-    Date.now(),
-    id,
-  ]);
+  await database.runAsync(
+    'UPDATE ledger_records SET reimbursed = ?, updated_at = MAX(?, updated_at + 1), local_dirty = 1 WHERE id = ?',
+    [reimbursed ? 1 : 0, Date.now(), id],
+  );
 }
 
 // 周期记账幂等守卫：同一账本里已存在该 uuid（含墓碑）时，不再插入同一到期日的流水。
@@ -719,8 +750,8 @@ export async function addRecurringRule(rule: RecurringRuleInput): Promise<void> 
   const updatedAt = rule.updatedAt ?? Date.now();
   await database.runAsync(
     `INSERT INTO recurring_rules
-     (name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, created_at, uuid, user_id, updated_at, deleted, ledger_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+     (name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, created_at, uuid, user_id, updated_at, deleted, local_dirty, ledger_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
     [
       rule.name,
       rule.amount,
@@ -748,7 +779,7 @@ export async function updateRecurringRule(rule: RecurringRule): Promise<void> {
     `UPDATE recurring_rules SET
        name = ?, amount = ?, type = ?, category = ?, frequency = ?,
        day_of_week = ?, day_of_month = ?, month_of_year = ?, note = ?, enabled = ?, last_generated = ?,
-       updated_at = MAX(?, updated_at + 1)
+       updated_at = MAX(?, updated_at + 1), local_dirty = 1
      WHERE id = ?`,
     [
       rule.name,
@@ -771,7 +802,7 @@ export async function updateRecurringRule(rule: RecurringRule): Promise<void> {
 export async function deleteRecurringRule(id: number): Promise<void> {
   const database = await getDB();
   await database.runAsync(
-    'UPDATE recurring_rules SET deleted = 1, updated_at = MAX(?, updated_at + 1) WHERE id = ?',
+    'UPDATE recurring_rules SET deleted = 1, updated_at = MAX(?, updated_at + 1), local_dirty = 1 WHERE id = ?',
     [Date.now(), id],
   );
 }
@@ -818,11 +849,12 @@ export async function addCustomCategory(cat: {
   const uuid = cat.uuid ?? genUuid();
   const updatedAt = cat.updatedAt ?? Date.now();
   await database.runAsync(
-    `INSERT INTO custom_categories (key, label, emoji, color, type, created_at, uuid, updated_at, deleted, ledger_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `INSERT INTO custom_categories (key, label, emoji, color, type, created_at, uuid, updated_at, deleted, local_dirty, ledger_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)
      ON CONFLICT(key, ledger_id) DO UPDATE SET
        label = excluded.label, emoji = excluded.emoji, color = excluded.color,
-       type = excluded.type, uuid = excluded.uuid, updated_at = excluded.updated_at, deleted = 0`,
+       type = excluded.type, uuid = excluded.uuid, updated_at = excluded.updated_at, deleted = 0,
+       local_dirty = 1`,
     [cat.key, cat.label, cat.emoji, cat.color, cat.type, Date.now(), uuid, updatedAt, activeLedgerId],
   );
 }
@@ -831,7 +863,7 @@ export async function deleteCustomCategory(key: string): Promise<void> {
   const database = await getDB();
   // 必须限定账本：key 只在本账本内唯一，少了这个条件会把另一本账本的同 key 分类一起标删
   await database.runAsync(
-    'UPDATE custom_categories SET deleted = 1, updated_at = ? WHERE key = ? AND ledger_id = ?',
+    'UPDATE custom_categories SET deleted = 1, updated_at = MAX(?, updated_at + 1), local_dirty = 1 WHERE key = ? AND ledger_id = ?',
     [Date.now(), key, activeLedgerId],
   );
 }
@@ -849,7 +881,7 @@ export async function updateCustomCategory(cat: {
   const updatedAt = cat.updatedAt ?? Date.now();
   await database.runAsync(
     `UPDATE custom_categories
-     SET label = ?, emoji = ?, color = ?, type = ?, updated_at = ?
+     SET label = ?, emoji = ?, color = ?, type = ?, updated_at = MAX(?, updated_at + 1), local_dirty = 1
      WHERE key = ? AND ledger_id = ?`,
     [cat.label, cat.emoji, cat.color, cat.type, updatedAt, cat.key, activeLedgerId],
   );
@@ -919,7 +951,7 @@ export async function getReimbursableRecords(userId = 0): Promise<LedgerRecord[]
 export async function markAllReimbursed(userId = 0): Promise<void> {
   const database = await getDB();
   await database.runAsync(
-    `UPDATE ledger_records SET reimbursed = 1, updated_at = MAX(?, updated_at + 1), manual_edit = 1 WHERE deleted = 0 AND ledger_id = ? AND type = 'expense' AND reimbursable = 1 AND reimbursed = 0${
+    `UPDATE ledger_records SET reimbursed = 1, updated_at = MAX(?, updated_at + 1), manual_edit = 1, local_dirty = 1 WHERE deleted = 0 AND ledger_id = ? AND type = 'expense' AND reimbursable = 1 AND reimbursed = 0${
       userId > 0 ? ' AND user_id = ?' : ''
     }`,
     userId > 0 ? [Date.now(), activeLedgerId, userId] : [Date.now(), activeLedgerId],
@@ -978,8 +1010,8 @@ export async function bulkInsertRecords(records: Omit<LedgerRecord, 'id'>[]): Pr
       if (seen.has(uuid)) continue;
       seen.add(uuid);
       await database.runAsync(
-        `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, reimbursed, uuid, user_id, updated_at, deleted, ledger_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, reimbursed, uuid, user_id, updated_at, deleted, local_dirty, ledger_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
         [
           r.amount,
           r.category,
@@ -1044,7 +1076,7 @@ export async function replaceRecordsByIdentity(records: ImportedRecord[]): Promi
     for (const e of local) {
       if (!keep.has(e.uuid)) {
         await database.runAsync(
-          'UPDATE ledger_records SET deleted = 1, updated_at = ? WHERE uuid = ? AND ledger_id = ?',
+          'UPDATE ledger_records SET deleted = 1, updated_at = ?, local_dirty = 1 WHERE uuid = ? AND ledger_id = ?',
           [now, e.uuid, activeLedgerId],
         );
       }
@@ -1057,7 +1089,7 @@ export async function replaceRecordsByIdentity(records: ImportedRecord[]): Promi
       if (found) {
         await database.runAsync(
           `UPDATE ledger_records SET amount = ?, category = ?, type = ?, note = ?, date = ?, timestamp = ?,
-             reimbursable = ?, reimbursed = ?, user_id = ?, updated_at = ?, deleted = 0
+             reimbursable = ?, reimbursed = ?, user_id = ?, updated_at = ?, deleted = 0, local_dirty = 1
            WHERE id = ?`,
           [
             r.amount,
@@ -1075,8 +1107,8 @@ export async function replaceRecordsByIdentity(records: ImportedRecord[]): Promi
         );
       } else {
         await database.runAsync(
-          `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, reimbursed, uuid, user_id, updated_at, deleted, ledger_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+          `INSERT INTO ledger_records (amount, category, type, note, date, timestamp, reimbursable, reimbursed, uuid, user_id, updated_at, deleted, local_dirty, ledger_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
           [
             r.amount,
             r.category,
@@ -1110,7 +1142,7 @@ export async function replaceRecurringRulesByIdentity(rules: RecurringRule[]): P
     for (const e of local) {
       if (!keep.has(e.uuid)) {
         await database.runAsync(
-          'UPDATE recurring_rules SET deleted = 1, updated_at = ? WHERE uuid = ? AND ledger_id = ?',
+          'UPDATE recurring_rules SET deleted = 1, updated_at = ?, local_dirty = 1 WHERE uuid = ? AND ledger_id = ?',
           [now, e.uuid, activeLedgerId],
         );
       }
@@ -1140,15 +1172,15 @@ export async function replaceRecurringRulesByIdentity(rules: RecurringRule[]): P
           `UPDATE recurring_rules SET
              name = ?, amount = ?, type = ?, category = ?, frequency = ?, day_of_week = ?,
              day_of_month = ?, month_of_year = ?, note = ?, enabled = ?, last_generated = ?,
-             user_id = ?, updated_at = ?, deleted = 0
+             user_id = ?, updated_at = ?, deleted = 0, local_dirty = 1
            WHERE id = ?`,
           [...fields, found.id],
         );
       } else {
         await database.runAsync(
           `INSERT INTO recurring_rules
-           (name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, user_id, updated_at, created_at, uuid, deleted, ledger_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+           (name, amount, type, category, frequency, day_of_week, day_of_month, month_of_year, note, enabled, last_generated, user_id, updated_at, created_at, uuid, deleted, local_dirty, ledger_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
           [...fields, now, r.uuid, activeLedgerId],
         );
       }
@@ -1169,18 +1201,19 @@ export async function replaceCustomCategoriesByIdentity(cats: CustomCategory[]):
     for (const e of local) {
       if (!keep.has(e.uuid)) {
         await database.runAsync(
-          'UPDATE custom_categories SET deleted = 1, updated_at = ? WHERE uuid = ? AND ledger_id = ?',
+          'UPDATE custom_categories SET deleted = 1, updated_at = ?, local_dirty = 1 WHERE uuid = ? AND ledger_id = ?',
           [now, e.uuid, activeLedgerId],
         );
       }
     }
     for (const c of rows) {
       await database.runAsync(
-        `INSERT INTO custom_categories (key, label, emoji, color, type, created_at, uuid, updated_at, deleted, ledger_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        `INSERT INTO custom_categories (key, label, emoji, color, type, created_at, uuid, updated_at, deleted, local_dirty, ledger_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)
          ON CONFLICT(key, ledger_id) DO UPDATE SET
            label = excluded.label, emoji = excluded.emoji, color = excluded.color,
-           type = excluded.type, uuid = excluded.uuid, updated_at = excluded.updated_at, deleted = 0`,
+           type = excluded.type, uuid = excluded.uuid, updated_at = excluded.updated_at, deleted = 0,
+           local_dirty = 1`,
         [c.key, c.label, c.emoji, c.color, c.type, now, c.uuid, now, activeLedgerId],
       );
     }
@@ -1197,15 +1230,15 @@ export async function resetPersonalLedger(): Promise<void> {
   await database.withTransactionAsync(async () => {
     const now = Date.now();
     await database.runAsync(
-      'UPDATE ledger_records SET deleted = 1, updated_at = ? WHERE deleted = 0 AND ledger_id = ?',
+      'UPDATE ledger_records SET deleted = 1, updated_at = MAX(?, updated_at + 1), local_dirty = 1 WHERE deleted = 0 AND ledger_id = ?',
       [now, activeLedgerId],
     );
     await database.runAsync(
-      'UPDATE recurring_rules SET deleted = 1, updated_at = ? WHERE deleted = 0 AND ledger_id = ?',
+      'UPDATE recurring_rules SET deleted = 1, updated_at = MAX(?, updated_at + 1), local_dirty = 1 WHERE deleted = 0 AND ledger_id = ?',
       [now, activeLedgerId],
     );
     await database.runAsync(
-      'UPDATE custom_categories SET deleted = 1, updated_at = ? WHERE deleted = 0 AND ledger_id = ?',
+      'UPDATE custom_categories SET deleted = 1, updated_at = MAX(?, updated_at + 1), local_dirty = 1 WHERE deleted = 0 AND ledger_id = ?',
       [now, activeLedgerId],
     );
   });

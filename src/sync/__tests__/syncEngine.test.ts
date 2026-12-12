@@ -371,9 +371,7 @@ describe('runSync ledger scope', () => {
     };
     dbMock.getAllAsync.mockImplementation(async (sql: string) => {
       if (sql.includes('FROM recurring_rules') && sql.includes('WHERE ledger_id')) return [rule];
-      if (sql.includes('FROM ledger_records') && sql.includes('updated_at > ?')) {
-        return [localRecordForPush];
-      }
+      if (sql.includes('FROM ledger_records')) return [localRecordForPush];
       return [];
     });
     dbMock.getFirstAsync.mockImplementation(async (sql: string) => {
@@ -436,7 +434,7 @@ describe('runSync ledger scope', () => {
     expect(inserted).toHaveLength(0);
     // 本地版本顶到服务端之上，下一轮推送会把用户的版本发回去
     const bumped = dbMock.runAsync.mock.calls.find(([sql]) =>
-      String(sql).includes('SET updated_at = MAX(?, updated_at + 1) WHERE id = ?'),
+      String(sql).includes('updated_at = MAX(?, updated_at + 1), local_dirty = 1 WHERE id = ?'),
     );
     expect(bumped).toBeTruthy();
     expect(bumped?.[1]).toEqual([4000, 7]);

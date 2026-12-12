@@ -191,6 +191,8 @@ export async function apiSyncPush(
     method: 'POST',
     body: { ...changes, ledgerId },
     token,
+    // v0.12.9：升级后首次 dirty 全量补推可能一次带上全部存量，10s 对公网/慢 NAS 偏紧
+    timeoutMs: 30_000,
   });
 }
 
