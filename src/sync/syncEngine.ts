@@ -244,6 +244,7 @@ async function applyRecordRow(
   ledgerId: number,
   localIsFuture: (ts: number) => boolean,
   rules: Map<string, RulePayload>,
+  onProtected?: () => void,
 ): Promise<number> {
   // 查找一律带 ledger_id：uuid 在本地没有唯一约束、也不分账本，
   // 少了这个条件，家庭账本的 pull 会改写个人账本里的同 uuid 行（与服务端同源的问题）
@@ -282,6 +283,7 @@ async function applyRecordRow(
         r.updatedAt,
         local.id,
       ]);
+      onProtected?.();
       return 1;
     }
     await db.runAsync(
@@ -424,11 +426,12 @@ async function applyPullItem(
   serverTime: number,
   localIsFuture: (ts: number) => boolean,
   rules: Map<string, RulePayload>,
+  onProtected?: () => void,
 ): Promise<number> {
   try {
     switch (item.kind) {
       case 'record':
-        return await applyRecordRow(db, item.row, ledgerId, localIsFuture, rules);
+        return await applyRecordRow(db, item.row, ledgerId, localIsFuture, rules, onProtected);
       case 'recurring':
         return await applyRecurringRow(db, item.row, ledgerId, localIsFuture);
       case 'customCategory':
@@ -441,7 +444,11 @@ async function applyPullItem(
   }
 }
 
-async function applyPullChanges(changes: SyncChanges, serverTime: number, ledgerId: number): Promise<number> {
+async function applyPullChanges(
+  changes: SyncChanges,
+  serverTime: number,
+  ledgerId: number,
+): Promise<{ applied: number; protectedEdits: number }> {
   const db = await getDB();
   // v0.11.21：本地时间「跑到服务端时刻之后」说明这台设备时钟超前。
   // 此时本地 updated_at 不可信：它会让 r.updatedAt > local.updated_at 永远为假，
@@ -462,11 +469,15 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number, ledger
   ];
 
   let applied = 0;
+  let protectedEdits = 0;
+  const onProtected = () => {
+    protectedEdits++;
+  };
   for (let offset = 0; offset < items.length; offset += PULL_APPLY_BATCH_SIZE) {
     const batch = items.slice(offset, offset + PULL_APPLY_BATCH_SIZE);
     await db.withTransactionAsync(async () => {
       for (const item of batch) {
-        applied += await applyPullItem(db, item, ledgerId, serverTime, localIsFuture, rules);
+        applied += await applyPullItem(db, item, ledgerId, serverTime, localIsFuture, rules, onProtected);
       }
     });
     if (offset + PULL_APPLY_BATCH_SIZE < items.length) {
@@ -474,7 +485,7 @@ async function applyPullChanges(changes: SyncChanges, serverTime: number, ledger
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
   }
-  return applied;
+  return { applied, protectedEdits };
 }
 
 // ===== 主入口：执行一轮 push + pull =====
@@ -506,26 +517,35 @@ export async function runSync(): Promise<SyncResult> {
     await adoptUnassignedRowsIntoLedger(ledgerId);
 
     // --- push ---
-    const lastPushStr = await getSetting(watermarkKey(SETTING_KEYS.SYNC_LAST_PUSH_AT, ledgerId));
-    const lastPushAt = Number(lastPushStr ?? '0') || 0;
-    const { changes, maxLocalTs } = await collectPushChanges(lastPushAt, ledgerId);
-    const pushCount = Object.values(changes).reduce((s, arr) => s + (arr?.length ?? 0), 0);
-    let invalid = 0;
-    let invalidIds: string[] | undefined;
-    if (pushCount > 0) {
+    const pushKey = watermarkKey(SETTING_KEYS.SYNC_LAST_PUSH_AT, ledgerId);
+    const pushLocalChanges = async (): Promise<{
+      count: number;
+      invalid: number;
+      invalidIds?: string[];
+    }> => {
+      const lastPushStr = await getSetting(pushKey);
+      const lastPushAt = Number(lastPushStr ?? '0') || 0;
+      const { changes, maxLocalTs } = await collectPushChanges(lastPushAt, ledgerId);
+      const count = Object.values(changes).reduce((s, arr) => s + (arr?.length ?? 0), 0);
+      if (count === 0) return { count: 0, invalid: 0 };
       const pushRes = await apiSyncPush(config.baseUrl, config.token, changes, ledgerId);
       // v0.11.8：此前完全不看 push 响应，字段超限被服务端拒收时本地水位照样推进，
       // 那条数据就永远停在「我有、家人没有」且没有任何提示。
-      invalid = pushRes.invalid ?? 0;
-      invalidIds = pushRes.invalidIds;
       // 水位仍然推进：不推进会让这条每轮同步重发一次、每轮都被拒，同步彻底卡死。
       // 真正的修复是导入/录入入口已按服务端上限归一（见 exportData.SERVER_LIMITS），
       // 这里只把残余的异常如实报给 UI。
-      await saveSetting(watermarkKey(SETTING_KEYS.SYNC_LAST_PUSH_AT, ledgerId), String(maxLocalTs));
-      // 首次登录/老用户：同步即视为已确认归属，后续无需重复 claim
-    } else {
-      // 无变更也推进水位（本地无新数据时水位无意义，保持）
-    }
+      await saveSetting(pushKey, String(maxLocalTs));
+      return {
+        count,
+        invalid: pushRes.invalid ?? 0,
+        invalidIds: pushRes.invalidIds,
+      };
+    };
+
+    const firstPush = await pushLocalChanges();
+    let pushed = firstPush.count;
+    let invalid = firstPush.invalid;
+    const invalidIds: string[] = [...(firstPush.invalidIds ?? [])];
 
     // --- pull ---
     const pullKey = watermarkKey(SETTING_KEYS.SYNC_LAST_PULL_AT, ledgerId);
@@ -538,7 +558,7 @@ export async function runSync(): Promise<SyncResult> {
     const sinceSeq = Number(lastPullSeqStr ?? '0') || 0;
     const pullRes = await apiSyncPull(config.baseUrl, config.token, lastPullAt, ledgerId, sinceSeq);
     const serverTime = pullRes.serverTime || Date.now();
-    const pulled = await applyPullChanges(pullRes.changes, serverTime, ledgerId);
+    const { applied: pulled, protectedEdits } = await applyPullChanges(pullRes.changes, serverTime, ledgerId);
     // 时间戳水位继续维护：服务端被回滚/降级到老版本时仍有可用游标
     await saveSetting(pullKey, String(serverTime));
     // 只有服务端确认支持序号（返回 serverSeq）才推进序号水位；
@@ -547,6 +567,15 @@ export async function runSync(): Promise<SyncResult> {
       await saveSetting(pullSeqKey, String(pullRes.serverSeq));
     }
     await saveSetting(SETTING_KEYS.SYNC_LAST_SYNC_TIME, String(Date.now()));
+
+    // v0.12.6：拉取时发现本机编辑被「规则原值」覆盖，本地版本已顶到服务端之上。
+    // 同一轮立刻再推一次，保证服务器尽快拿到用户版本，而不是干等下一次前台/定时同步。
+    if (protectedEdits > 0) {
+      const retryPush = await pushLocalChanges();
+      pushed += retryPush.count;
+      invalid += retryPush.invalid;
+      if (retryPush.invalidIds) invalidIds.push(...retryPush.invalidIds);
+    }
 
     // v0.11.21：时钟超前设备的「未来时间」善后。
     // ① 本地行 updated_at 回落到服务端时间，避免长期压制家人编辑；
@@ -588,7 +617,7 @@ export async function runSync(): Promise<SyncResult> {
       // 成员缓存失败不影响同步主流程
     }
 
-    return { ok: true, pushed: pushCount, pulled, invalid, invalidIds };
+    return { ok: true, pushed, pulled, invalid, invalidIds: invalidIds.length ? invalidIds : undefined };
   } catch (e) {
     // 凭证失效（401）→ 自动清理登录态并通知 UI，避免同步静默失败、用户却以为仍登录
     // （v0.11.3；服务端 0.5.5 起默认 365 天长效）

@@ -354,8 +354,25 @@ describe('runSync ledger scope', () => {
       note: '',
       name: '房租',
     };
+    const localRecordForPush = {
+      uuid: 'rule-edit-0001@2026-12-06',
+      userId: 42,
+      amount: 5,
+      category: 'food',
+      type: 'expense',
+      note: '我改过',
+      date: '2026-12-06',
+      timestamp: 1000,
+      reimbursable: 0,
+      reimbursed: 0,
+      updatedAt: 100,
+      deleted: 0,
+    };
     dbMock.getAllAsync.mockImplementation(async (sql: string) => {
       if (sql.includes('FROM recurring_rules') && sql.includes('WHERE ledger_id')) return [rule];
+      if (sql.includes('FROM ledger_records') && sql.includes('updated_at > ?')) {
+        return [localRecordForPush];
+      }
       return [];
     });
     dbMock.getFirstAsync.mockImplementation(async (sql: string) => {
@@ -404,6 +421,9 @@ describe('runSync ledger scope', () => {
 
     expect(result.ok).toBe(true);
     expect(result.pulled).toBe(1);
+    // 发现规则原值覆盖后，同一轮同步里会立刻再推一次用户版本
+    expect(mocks.apiSyncPush).toHaveBeenCalledTimes(2);
+    expect(result.pushed).toBe(2);
     // 不允许把规则原值写进本地
     const inserted = dbMock.runAsync.mock.calls.filter(([sql]) =>
       String(sql).includes('INSERT INTO ledger_records'),
