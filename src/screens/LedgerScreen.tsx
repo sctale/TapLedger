@@ -693,18 +693,22 @@ const styles = StyleSheet.create({
   dayHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    alignItems: 'baseline',
+    alignItems: 'center',
+    gap: SPACING.sm,
     marginTop: SPACING.lg,
     marginBottom: SPACING.sm,
   },
   dayTitle: {
+    flexShrink: 1,
     fontSize: FONT_SIZE.lg,
     fontWeight: '700',
     color: COLORS.text,
   },
   daySummary: {
-    flexDirection: 'row',
-    gap: SPACING.md,
+    flexShrink: 0,
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    gap: 2,
   },
   daySummaryText: {
     fontSize: FONT_SIZE.sm,
