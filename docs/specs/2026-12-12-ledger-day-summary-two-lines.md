@@ -32,6 +32,7 @@
 
 ## 5. 实施与验证
 
-- [ ] `LedgerScreen` 的 `dayHeader/dayTitle/daySummary` 样式调整
-- [ ] tsc / eslint / prettier / 单测
-- [ ] 构建 APK、验签、工坊发布
+- [x] `LedgerScreen` 的 `dayHeader/dayTitle/daySummary` 样式调整（日期左、汇总右侧纵向两行）
+- [x] tsc / eslint / prettier / 60 项单测
+- [x] GitHub Release v0.12.10：资产 sha256 `6d814d8d…a7d16501`，与本地一致
+- [x] SCTale 工坊线上已切到 0.12.10（下载选国内加速 A）
